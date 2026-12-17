@@ -484,6 +484,12 @@ app.whenReady().then(async () => {
         const m = document.querySelector('#dialog-modal');
         if (!m.classList.contains('hidden') && answers.length) {
           document.querySelector('#dialog-input').value = answers.shift();
+          // The second question (the name) also asks whether the command runs right away.
+          if (!answers.length) {
+            window.__checkShown = !document.querySelector('#dialog-check-row').classList.contains('hidden');
+            window.__checkDefault = document.querySelector('#dialog-check').checked;
+            document.querySelector('#dialog-check').checked = true;
+          }
           document.querySelector('#dialog-ok').click();
         }
       });
@@ -491,8 +497,10 @@ app.whenReady().then(async () => {
       window.__obs2 = obs;
       [...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.classList.contains('add')).click();
     })()`);
-    await until(() => js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].some(c => c.textContent === 'Who am I')`), 5000, 'new chip');
-    assert(store.getHost(hDirect.id).commands.some((c) => c.command === 'whoami' && c.name === 'Who am I'), 'not saved to hosts.json');
+    await until(() => js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].some(c => c.textContent.endsWith('Who am I'))`), 5000, 'new chip');
+    assert(store.getHost(hDirect.id).commands.some((c) => c.command === 'whoami' && c.name === 'Who am I' && c.run === true), 'not saved to hosts.json (with Run)');
+    assert(await js('window.__checkShown') === true && await js('window.__checkDefault') === false, 'the "run right away" choice should be offered, off by default');
+    assert(await js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.textContent.endsWith('Who am I')).querySelector('.cmd-run-icon') !== null`), 'chip should show ▶');
     await js('window.__obs2.disconnect(); closeTab(activeTab)');
   });
 

@@ -91,7 +91,8 @@ async function call(promise) {
 let dialogResolve = null;
 
 // cursorEnd: put the cursor after the value instead of selecting the name (for paths).
-function openDialog({ title, message = '', input = false, type = 'text', value = '', okText = 'OK', danger = false, cursorEnd = false }) {
+// check: { label, checked } adds a checkbox; the dialog then resolves to { value, checked }.
+function openDialog({ title, message = '', input = false, type = 'text', value = '', okText = 'OK', danger = false, cursorEnd = false, check = null }) {
   if (dialogResolve) dialogResolve(null);
   const modal = $('#dialog-modal');
   const inp = $('#dialog-input');
@@ -101,6 +102,9 @@ function openDialog({ title, message = '', input = false, type = 'text', value =
   inp.hidden = !input;
   inp.type = type;
   inp.value = value;
+  $('#dialog-check-row').classList.toggle('hidden', !check);
+  $('#dialog-check-label').textContent = check?.label || '';
+  $('#dialog-check').checked = !!check?.checked;
   const ok = $('#dialog-ok');
   ok.textContent = okText;
   ok.className = `btn ${danger ? 'danger' : 'primary'}`;
@@ -118,7 +122,7 @@ function openDialog({ title, message = '', input = false, type = 'text', value =
     dialogResolve = (v) => {
       dialogResolve = null;
       modal.classList.add('hidden');
-      resolve(v);
+      resolve(check && v !== null ? { value: v, checked: $('#dialog-check').checked } : v);
     };
   });
 }
@@ -1334,11 +1338,16 @@ function createTerminalPane(host) {
   async function saveCommandFromTerminal() {
     const cmd = await promptDialog({ title: `Save a command for ${host.name}`, message: 'Command (multi-line commands can be added in the host editor):', value: term.getSelection().trim(), okText: 'Next' });
     if (!cmd || !cmd.trim()) { term.focus(); return; }
-    const name = await promptDialog({ title: 'Name for this command', value: cmd.trim().slice(0, 40), okText: 'Save' });
-    if (name == null) { term.focus(); return; }
+    const answer = await promptDialog({
+      title: 'Name for this command',
+      value: cmd.trim().slice(0, 40),
+      okText: 'Save',
+      check: { label: 'Run it right away when clicked (presses Enter for you)', checked: false },
+    });
+    if (answer == null) { term.focus(); return; }
     const h = currentHost();
     try {
-      await call(api.hosts.save({ ...h, commands: [...(h.commands || []), { name, command: cmd, run: false }] }));
+      await call(api.hosts.save({ ...h, commands: [...(h.commands || []), { name: answer.value, command: cmd, run: answer.checked }] }));
       await loadHosts();
     } catch (e) {
       alertError('Could not save the command', e);
