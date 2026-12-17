@@ -503,6 +503,150 @@ app.whenReady().then(async () => {
     await js('closeTab(activeTab)');
   });
 
+  console.log('\nSplit terminals');
+  const paneTexts = () => js(`termPanes(activeTab.layout).map(p => { const b = p.term.buffer.active; let t = ''; for (let i = 0; i < b.length; i++) t += b.getLine(i).translateToString(true) + '\\n'; return t; })`);
+  await test('split right opens the same host again, side by side', async () => {
+    await js(`openTerminal(hosts.find(x => x.name === 'target-direct'))`);
+    await until(() => termText().then((t) => t.includes('Welcome to target')), 10000, 'first banner');
+    await js(`document.querySelector('#btn-split-right').click()`);
+    await until(() => paneTexts().then((t) => t.length === 2 && t.every((x) => x.includes('Welcome to target'))), 10000, 'both panes connected');
+    const info = await js(`(() => { const [a, b] = termPanes(activeTab.layout).map(p => p.root.getBoundingClientRect()); return { dir: activeTab.layout.dir, multi: activeTab.view.classList.contains('multi'), a: [a.left, a.width], b: [b.left, b.width], focusedSecond: activeTab.focused === termPanes(activeTab.layout)[1], title: activeTab.button.querySelector('.tab-title').textContent, tabs: tabs.length }; })()`);
+    assert(info.dir === 'row' && info.multi, `layout: ${JSON.stringify(info)}`);
+    assert(info.b[0] > info.a[0] && Math.abs(info.a[1] - info.b[1]) < 10, `panes not side by side: ${JSON.stringify(info)}`);
+    assert(info.focusedSecond, 'the new terminal should get the focus');
+    assert(info.title === 'target-direct | target-direct', `tab title: ${info.title}`);
+    assert(info.tabs === 1, 'split should not open a tab');
+    // Typing goes to the focused (new) pane only.
+    await js(`activeTab.focused.term.paste('right-pane\\r')`);
+    await until(() => paneTexts().then((t) => t[1].includes('target says: right-pane') && !t[0].includes('right-pane')), 5000, 'echo in the right pane only');
+  });
+  await test('a tab dragged onto a terminal docks below it, and keeps its session', async () => {
+    const splitTab = await js('activeTab.id');
+    await js(`openTerminal(hosts.find(x => x.name === 'target-via-jump1'))`);
+    await until(() => termText().then((t) => t.includes('Welcome to target')), 10000, 'second tab banner');
+    await js(`activeTab.term.paste('before-move\\r')`);
+    await until(() => termText().then((t) => t.includes('target says: before-move')), 5000, 'echo before move');
+    // Real drag events: tab button onto the bottom edge of the first pane of the split tab.
+    await js(`(() => {
+      const src = activeTab;
+      const dst = tabs.find(t => t.id === '${splitTab}');
+      const dt = new DataTransfer();
+      src.button.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      activateTab(dst);
+      const root = termPanes(dst.layout)[0].root;
+      const r = root.getBoundingClientRect();
+      const at = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.left + r.width / 2, clientY: r.bottom - 5 };
+      root.dispatchEvent(new DragEvent('dragover', at));
+      root.dispatchEvent(new DragEvent('drop', at));
+    })()`);
+    const info = await js(`({ tabs: tabs.length, n: termPanes(activeTab.layout).length, top: activeTab.layout.dir, inner: activeTab.layout.a.dir, focused: activeTab.focused.host.name })`);
+    assert(info.tabs === 1 && info.n === 3, `after dock: ${JSON.stringify(info)}`);
+    assert(info.top === 'row' && info.inner === 'column', `layout after dock: ${JSON.stringify(info)}`);
+    assert(info.focused === 'target-via-jump1', 'docked terminal should be focused');
+    const moved = (await paneTexts())[1];
+    assert(moved.includes('target says: before-move'), 'scrollback lost when docking');
+    await js(`activeTab.term.paste('after-move\\r')`);
+    await until(() => paneTexts().then((t) => t[1].includes('target says: after-move')), 5000, 'session still alive after docking');
+  });
+  await test('a host dragged from the sidebar opens next to a terminal', async () => {
+    await js(`(() => {
+      const item = [...document.querySelectorAll('#host-list .local-host')][0];
+      const dt = new DataTransfer();
+      item.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      const root = termPanes(activeTab.layout)[2].root;
+      const r = root.getBoundingClientRect();
+      const at = { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.right - 5, clientY: r.top + r.height / 2 };
+      root.dispatchEvent(new DragEvent('dragover', at));
+      root.dispatchEvent(new DragEvent('drop', at));
+    })()`);
+    const names = await js('termPanes(activeTab.layout).map(p => p.host.name)');
+    assert(JSON.stringify(names) === JSON.stringify(['target-direct', 'target-via-jump1', 'target-direct', 'Local']), `panes: ${names}`);
+  });
+  await test('move a terminal to its own tab, close one, Ctrl+Shift+W closes only the focused one', async () => {
+    await js(`popOutPane(termPanes(activeTab.layout)[1])`);
+    let info = await js(`({ tabs: tabs.length, title: activeTab.button.querySelector('.tab-title').textContent, split: isSplit(activeTab) })`);
+    assert(info.tabs === 2 && !info.split && info.title.startsWith('target-via-jump1'), `pop out: ${JSON.stringify(info)}`);
+    await until(() => termText().then((t) => t.includes('target says: after-move')), 3000, 'popped-out terminal keeps its scrollback');
+    await js('closeTab(activeTab)');
+    await js(`closePane(termPanes(activeTab.layout).find(p => p.host.local))`);
+    info = await js(`({ tabs: tabs.length, n: termPanes(activeTab.layout).length })`);
+    assert(info.tabs === 1 && info.n === 2, `after close pane: ${JSON.stringify(info)}`);
+    await js(`activeTab.focused.focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'W', code: 'KeyW', ctrlKey: true, shiftKey: true, bubbles: true }))`);
+    info = await js(`({ tabs: tabs.length, n: termPanes(activeTab.layout).length, multi: activeTab.view.classList.contains('multi') })`);
+    assert(info.tabs === 1 && info.n === 1 && !info.multi, `after Ctrl+Shift+W: ${JSON.stringify(info)}`);
+    await js('closeTab(activeTab)');
+  });
+
+  console.log('\nMoving files over SFTP');
+  await test('move files between folders on the server: cut/paste, Move to…, drag onto a folder', async () => {
+    const mv = path.join(remoteRoot, 'mv');
+    fs.mkdirSync(path.join(mv, 'sub'), { recursive: true });
+    fs.mkdirSync(path.join(mv, 'other'));
+    for (const f of ['a.txt', 'b.txt', 'c.txt', 'dup.txt']) fs.writeFileSync(path.join(mv, f), f);
+    fs.writeFileSync(path.join(mv, 'sub', 'dup.txt'), 'already there');
+    await js(`openSftp(hosts.find(x => x.name === 'target-direct'))`);
+    const R = `document.querySelectorAll('.tabview.active .pane')[1]`;
+    const rows = () => js(`[...${R}.querySelectorAll('tr[data-name]')].map(r => r.dataset.name)`);
+    await until(() => js(`${R}.querySelectorAll('tr[data-name]').length > 0`), 10000, 'remote listing');
+    const go = (dir) => js(`(() => { const i = ${R}.querySelector('.path-input'); i.value = '${dir}'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+    const click = (name, extra = '') => js(`${R}.querySelector('tr[data-name="${name}"]').dispatchEvent(new MouseEvent('click', { bubbles: true${extra} }))`);
+    const key = (k, ctrl = false) => js(`${R}.querySelector('.table-wrap').dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', ctrlKey: ${ctrl}, bubbles: true, cancelable: true }))`);
+    await go('/mv');
+    await until(() => rows().then((r) => r.includes('a.txt')), 5000, '/mv listing');
+
+    // Cut a.txt, open sub, paste.
+    await click('a.txt');
+    await key('x', true);
+    assert(await js(`${R}.querySelector('tr[data-name="a.txt"]').classList.contains('cut')`), 'cut file should be marked');
+    await go('/mv/sub');
+    await until(() => rows().then((r) => r.includes('dup.txt') && !r.includes('a.txt')), 5000, 'sub listing');
+    await key('v', true);
+    await until(() => rows().then((r) => r.includes('a.txt')), 5000, 'a.txt pasted into sub');
+    assert(fs.existsSync(path.join(mv, 'sub', 'a.txt')) && !fs.existsSync(path.join(mv, 'a.txt')), 'a.txt not moved on disk');
+
+    // Move to… (F6) with a relative path.
+    await go('/mv');
+    await until(() => rows().then((r) => !r.includes('a.txt') && r.includes('b.txt')), 5000, '/mv listing again');
+    await click('b.txt');
+    await key('F6');
+    await until(() => js(`!document.querySelector('#dialog-modal').classList.contains('hidden')`), 3000, 'move dialog');
+    assert(await js(`document.querySelector('#dialog-input').value`) === '/mv', 'dialog should start at the current folder');
+    await js(`document.querySelector('#dialog-input').value = 'other'; document.querySelector('#dialog-ok').click()`);
+    await until(() => rows().then((r) => !r.includes('b.txt')), 5000, 'b.txt moved away');
+    assert(fs.existsSync(path.join(mv, 'other', 'b.txt')), 'b.txt not in other/');
+
+    // Drag c.txt onto the "sub" row.
+    await js(`(() => {
+      const src = ${R}.querySelector('tr[data-name="c.txt"]');
+      const dst = ${R}.querySelector('tr[data-name="sub"]');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+    })()`);
+    await until(() => rows().then((r) => !r.includes('c.txt')), 5000, 'c.txt dragged into sub');
+    assert(fs.existsSync(path.join(mv, 'sub', 'c.txt')), 'c.txt not in sub/');
+
+    // Never overwrites: dup.txt already exists in sub.
+    await click('dup.txt');
+    await key('F6');
+    await until(() => js(`!document.querySelector('#dialog-modal').classList.contains('hidden')`), 3000, 'move dialog 2');
+    await js(`document.querySelector('#dialog-input').value = '/mv/sub'; document.querySelector('#dialog-ok').click()`);
+    await until(() => js(`/already exists/.test(document.querySelector('#dialog-message').textContent)`), 5000, 'conflict message');
+    await js(`document.querySelector('#dialog-ok').click()`);
+    assert(fs.readFileSync(path.join(mv, 'sub', 'dup.txt'), 'utf8') === 'already there', 'existing file was overwritten');
+    assert(fs.existsSync(path.join(mv, 'dup.txt')), 'conflicting file should stay');
+
+    // A folder cannot go into itself.
+    await click('sub');
+    await key('F6');
+    await until(() => js(`!document.querySelector('#dialog-modal').classList.contains('hidden')`), 3000, 'move dialog 3');
+    await js(`document.querySelector('#dialog-input').value = 'sub'; document.querySelector('#dialog-ok').click()`);
+    await until(() => js(`/into itself/.test(document.querySelector('#dialog-message').textContent)`), 5000, 'into-itself message');
+    await js(`document.querySelector('#dialog-ok').click()`);
+    await js('closeTab(activeTab)');
+  });
+
   console.log('\nImport (Termius CSV / SSH config)');
   const impDir = path.join(tmp, 'import');
   fs.mkdirSync(path.join(impDir, 'config.d'), { recursive: true });

@@ -50,6 +50,7 @@ function fmtMode(mode, isDir) {
 const remotePath = {
   sep: '/',
   join: (dir, name) => (dir.endsWith('/') ? dir + name : `${dir}/${name}`),
+  isAbs: (p) => p.startsWith('/'),
   parent: (p) => {
     const s = p.replace(/\/+$/, '');
     const i = s.lastIndexOf('/');
@@ -61,6 +62,7 @@ const localSep = api.platform === 'win32' ? '\\' : '/';
 const localPath = {
   sep: localSep,
   join: (dir, name) => (dir.endsWith(localSep) ? dir + name : dir + localSep + name),
+  isAbs: (p) => p.startsWith('~') || (localSep === '/' ? p.startsWith('/') : /^([A-Za-z]:[\\/]|\\\\)/.test(p)),
   parent: (p) => {
     if (localSep === '/') return remotePath.parent(p);
     const s = p.replace(/\\+$/, '');
@@ -88,7 +90,8 @@ async function call(promise) {
 
 let dialogResolve = null;
 
-function openDialog({ title, message = '', input = false, type = 'text', value = '', okText = 'OK', danger = false }) {
+// cursorEnd: put the cursor after the value instead of selecting the name (for paths).
+function openDialog({ title, message = '', input = false, type = 'text', value = '', okText = 'OK', danger = false, cursorEnd = false }) {
   if (dialogResolve) dialogResolve(null);
   const modal = $('#dialog-modal');
   const inp = $('#dialog-input');
@@ -107,7 +110,8 @@ function openDialog({ title, message = '', input = false, type = 'text', value =
       inp.focus();
       // Select the name without extension, like a file manager does.
       const dot = value.lastIndexOf('.');
-      inp.setSelectionRange(0, dot > 0 ? dot : value.length);
+      if (cursorEnd) inp.setSelectionRange(value.length, value.length);
+      else inp.setSelectionRange(0, dot > 0 ? dot : value.length);
     } else ok.focus();
   }, 0);
   return new Promise((resolve) => {
@@ -215,7 +219,9 @@ function hostItem(h, depth) {
   const item = el('div', {
     class: `host${h.color ? ' has-env' : ''}${depth ? ' nested' : ''}`,
     style: `--depth: ${depth - 1}`,
-    title: `${hostLabel(h)}${h.legacyAlgorithms ? '\nOlder algorithms allowed (old server)' : ''}\nClick to open a terminal${h.notes ? `\n\n${h.notes}` : ''}`,
+    title: `${hostLabel(h)}${h.legacyAlgorithms ? '\nOlder algorithms allowed (old server)' : ''}\nClick to open a terminal, or drag onto a terminal to open it next to that one${h.notes ? `\n\n${h.notes}` : ''}`,
+    draggable: 'true',
+    ondragstart: (e) => startTermDrag(e, { host: h }),
     onclick: () => openTerminal(h),
   },
   el('div', { class: 'host-main' },
@@ -278,7 +284,9 @@ function renderHostList() {
   const q = $('#host-search').value.trim().toLowerCase();
   list.replaceChildren(el('div', {
     class: 'host local-host',
-    title: 'Open a terminal on this computer (Ctrl+Shift+T)',
+    title: 'Open a terminal on this computer (Ctrl+Shift+T), or drag onto a terminal to open it next to that one',
+    draggable: 'true',
+    ondragstart: (e) => startTermDrag(e, { host: LOCAL_HOST }),
     onclick: () => openTerminal(LOCAL_HOST),
   },
   el('span', { class: 'local-icon', text: '>_' }),
@@ -711,23 +719,42 @@ function jumpPath(h) {
 
 const tabs = [];
 let activeTab = null;
+const KIND_LABEL = { ssh: 'SSH', sftp: 'SFTP', local: 'LOCAL' };
 
-function createTab({ title, kind, view, host }) {
+function createTab({ title, kind, view, host, draggable = false }) {
   const n = tabs.filter((t) => t.baseTitle === title && t.kind === kind).length;
-  const tab = { id: crypto.randomUUID(), baseTitle: title, kind, view, onShow: null, onClose: null };
+  const tab = { id: crypto.randomUUID(), baseTitle: title, kind, view, suffix: n ? ` (${n + 1})` : '', onShow: null, onClose: null };
+  let hoverTimer = null;
   tab.button = el('div', {
-    class: `tab kind-${kind}`,
-    title,
+    class: 'tab',
+    draggable: draggable ? 'true' : null,
     onclick: () => activateTab(tab),
     onauxclick: (e) => { if (e.button === 1) closeTab(tab); },
-  },
-  el('span', { class: 'tab-kind', text: { ssh: 'SSH', sftp: 'SFTP', local: 'LOCAL' }[kind] }),
-  host?.label ? el('span', { class: 'env-badge', text: host.label }) : null,
-  el('span', { class: 'tab-title', text: n ? `${title} (${n + 1})` : title }),
-  el('span', { class: 'tab-dot' }),
-  el('button', { class: 'tab-close', title: 'Close', text: '×', onclick: (e) => { e.stopPropagation(); closeTab(tab); } }));
+    ondragstart: (e) => { if (draggable) startTermDrag(e, { tab }); },
+    // Holding a dragged terminal or host over a tab shows that tab, so it can be dropped there.
+    ondragenter: () => {
+      if (!termDrag || tab === activeTab) return;
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => { if (termDrag) activateTab(tab); }, 450);
+    },
+    ondragleave: (e) => { if (!tab.button.contains(e.relatedTarget)) clearTimeout(hoverTimer); },
+    ondrop: () => clearTimeout(hoverTimer),
+  });
+  // badges: [{ label, color }]; color: the environment colour of the tab's underline.
+  tab.setInfo = ({ kind: k, title: text, badges = [], color = '', tooltip = text }) => {
+    for (const x of Object.keys(KIND_LABEL)) tab.button.classList.toggle(`kind-${x}`, x === k);
+    tab.button.classList.toggle('has-env', !!color);
+    if (color) tab.button.style.setProperty('--env', color);
+    tab.button.title = tooltip;
+    tab.button.replaceChildren(
+      el('span', { class: 'tab-kind', text: KIND_LABEL[k] }),
+      ...badges.map((b) => el('span', { class: 'env-badge', style: b.color ? `--env: ${b.color}` : null, text: b.label })),
+      el('span', { class: 'tab-title', text }),
+      el('span', { class: 'tab-dot' }),
+      el('button', { class: 'tab-close', title: 'Close', text: '×', draggable: 'false', onclick: (e) => { e.stopPropagation(); closeTab(tab); } }));
+  };
+  tab.setInfo({ kind, title: title + tab.suffix, badges: host?.label ? [{ label: host.label, color: host.color }] : [], color: host?.color });
   tab.setState = (state) => { tab.button.dataset.state = state; };
-  if (host?.color) { tab.button.classList.add('has-env'); applyEnvColor(tab.button, host); }
   $('#tabbar').append(tab.button);
   view.classList.add('tabview');
   $('#tabviews').append(view);
@@ -743,40 +770,340 @@ function activateTab(tab) {
     t.view.classList.toggle('active', t === tab);
   }
   $('#welcome').hidden = tabs.length > 0;
+  $('#tab-actions').classList.toggle('hidden', !tab?.terminal);
   if (tab && tab.onShow) requestAnimationFrame(tab.onShow);
 }
 
-function closeTab(tab) {
+// Removes a tab from the tab bar without closing what is in it (used when its
+// terminals move into another tab).
+function detachTab(tab) {
   const i = tabs.indexOf(tab);
   if (i < 0) return;
   tabs.splice(i, 1);
-  if (tab.onClose) tab.onClose();
   tab.button.remove();
   tab.view.remove();
   if (activeTab === tab) activateTab(tabs[Math.min(i, tabs.length - 1)] || null);
   $('#welcome').hidden = tabs.length > 0;
 }
 
-// Ctrl+Tab / Ctrl+Shift+Tab to cycle, Ctrl+Shift+W to close.
+function closeTab(tab) {
+  if (!tabs.includes(tab)) return;
+  if (tab.onClose) tab.onClose();
+  detachTab(tab);
+}
+
+const isSplit = (tab) => !!(tab?.terminal && tab.layout.dir);
+
+// Ctrl+Tab / Ctrl+Shift+Tab to cycle, Ctrl+Shift+W to close, Ctrl+Shift+E / O to split,
+// Alt+arrows to move between split terminals.
 document.addEventListener('keydown', (e) => {
+  const stop = () => { e.preventDefault(); e.stopPropagation(); }; // keep the key from reaching a focused terminal
   if (e.ctrlKey && e.shiftKey && e.code === 'KeyT') {
-    e.preventDefault();
-    e.stopPropagation(); // keep the key from reaching a focused terminal
+    stop();
     openTerminal(LOCAL_HOST);
   } else if (e.ctrlKey && e.key === 'Tab' && tabs.length) {
-    e.preventDefault();
-    e.stopPropagation();
+    stop();
     const i = tabs.indexOf(activeTab);
     activateTab(tabs[(i + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length]);
-  } else if (e.ctrlKey && e.shiftKey && (e.key === 'W' || e.key === 'w') && activeTab) {
-    e.preventDefault();
-    e.stopPropagation();
-    closeTab(activeTab);
+  } else if (e.ctrlKey && e.shiftKey && e.code === 'KeyW' && activeTab) {
+    stop();
+    if (isSplit(activeTab)) closePane(activeTab.focused);
+    else closeTab(activeTab);
+  } else if (e.ctrlKey && e.shiftKey && (e.code === 'KeyE' || e.code === 'KeyO') && activeTab?.terminal) {
+    stop();
+    splitPane(activeTab.focused, e.code === 'KeyE' ? 'right' : 'bottom');
+  } else if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.key.startsWith('Arrow') && isSplit(activeTab)) {
+    stop();
+    focusNeighbor(e.key.slice(5).toLowerCase());
   }
 }, true);
 
 // ===========================================================================
-// SSH terminal tab
+// Terminal tabs: one terminal, or several side by side / one under the other
+// ===========================================================================
+
+// A terminal tab has a layout tree: a leaf is { pane } (pane.leaf), a split is
+// { dir, a, b, ratio } with dir 'row' (a left of b) or 'column' (a above b).
+
+const termPanes = (node) => (node.pane ? [node.pane] : [...termPanes(node.a), ...termPanes(node.b)]);
+
+function findParent(node, child) {
+  if (node.pane) return null;
+  if (node.a === child || node.b === child) return node;
+  return findParent(node.a, child) || findParent(node.b, child);
+}
+
+function replaceNode(tab, oldNode, newNode) {
+  if (tab.layout === oldNode) { tab.layout = newNode; return; }
+  const parent = findParent(tab.layout, oldNode);
+  if (parent.a === oldNode) parent.a = newNode;
+  else parent.b = newNode;
+}
+
+function createTermTab(layout) {
+  const first = termPanes(layout)[0];
+  const view = el('div', { class: 'terms' });
+  const tab = createTab({ title: first.host.name, kind: first.host.local ? 'local' : 'ssh', view, host: first.host, draggable: true });
+  tab.terminal = true;
+  tab.layout = layout;
+  tab.focused = first;
+  for (const p of termPanes(layout)) p.tab = tab;
+  Object.defineProperty(tab, 'term', { get: () => tab.focused?.term });
+  tab.refreshCommands = () => { for (const p of termPanes(tab.layout)) p.refreshCommands(); };
+  tab.onShow = () => {
+    for (const p of termPanes(tab.layout)) p.fit();
+    tab.focused?.focus();
+  };
+  tab.onClose = () => { for (const p of termPanes(tab.layout)) p.dispose(); };
+  renderLayout(tab);
+  activateTab(tab);
+  return tab;
+}
+
+// Rebuilds the tab's DOM from its layout tree. Terminal elements are moved, not
+// recreated, so their sessions and scrollback stay.
+function renderLayout(tab) {
+  const build = (node) => {
+    if (node.pane) return node.pane.root;
+    const a = build(node.a);
+    const b = build(node.b);
+    const setRatio = () => { a.style.flex = `${node.ratio} 1 0`; b.style.flex = `${1 - node.ratio} 1 0`; };
+    setRatio();
+    const gutter = el('div', {
+      class: 'split-gutter',
+      title: 'Drag to resize · double-click to make both equal',
+      onmousedown: (e) => dragGutter(e, tab, node, setRatio),
+      ondblclick: () => { node.ratio = 0.5; setRatio(); },
+    });
+    node.el = el('div', { class: `split split-${node.dir}` }, a, gutter, b);
+    return node.el;
+  };
+  const root = build(tab.layout);
+  root.style.flex = '1 1 0';
+  tab.view.replaceChildren(root);
+  tab.view.classList.toggle('multi', !!tab.layout.dir);
+  updateTermTab(tab);
+}
+
+function dragGutter(e, tab, node, setRatio) {
+  e.preventDefault();
+  const box = node.el.getBoundingClientRect();
+  const row = node.dir === 'row';
+  document.body.classList.add(row ? 'resizing-cols' : 'resizing-rows');
+  const move = (ev) => {
+    const r = row ? (ev.clientX - box.left) / box.width : (ev.clientY - box.top) / box.height;
+    node.ratio = Math.min(0.9, Math.max(0.1, r));
+    setRatio();
+  };
+  window.addEventListener('mousemove', move);
+  window.addEventListener('mouseup', () => {
+    window.removeEventListener('mousemove', move);
+    document.body.classList.remove('resizing-cols', 'resizing-rows');
+    tab.focused?.focus();
+  }, { once: true });
+}
+
+// Tab button: the names of all its terminals, the badges of their environments.
+function updateTermTab(tab) {
+  const panes = termPanes(tab.layout);
+  if (!panes.includes(tab.focused)) tab.focused = panes[0];
+  const f = tab.focused;
+  const multi = panes.length > 1;
+  const badges = [];
+  for (const p of panes) if (p.host.label && !badges.some((b) => b.label === p.host.label)) badges.push({ label: p.host.label, color: p.host.color });
+  tab.setInfo({
+    kind: f.host.local ? 'local' : 'ssh',
+    title: multi ? panes.map((p) => p.host.name).join(' | ') : f.host.name + (f.host.name === tab.baseTitle ? tab.suffix : ''),
+    badges,
+    color: f.host.color || panes.find((p) => p.host.color)?.host.color || '',
+    tooltip: panes.map((p) => (p.host.local ? 'Local terminal' : `${p.host.name} (${hostLabel(p.host)})`)).join('\n')
+      + (multi ? '' : '\n\nDrag this tab onto another terminal to show both side by side'),
+  });
+  for (const p of panes) p.root.classList.toggle('focused', multi && p === f);
+  updateTabState(tab);
+}
+
+function updateTabState(tab) {
+  const states = termPanes(tab.layout).map((p) => p.state);
+  tab.setState(states.includes('error') ? 'error' : states.includes('connecting') ? 'connecting' : 'connected');
+}
+
+function setFocusedPane(pane) {
+  const tab = pane.tab;
+  if (!tab || tab.focused === pane) return;
+  tab.focused = pane;
+  updateTermTab(tab);
+}
+
+// Puts node (a pane's leaf or a whole layout) next to target: side is left/right/top/bottom.
+function insertNextTo(target, node, side) {
+  const tab = target.tab;
+  for (const p of termPanes(node)) p.tab = tab;
+  const first = side === 'left' || side === 'top';
+  replaceNode(tab, target.leaf, {
+    dir: side === 'left' || side === 'right' ? 'row' : 'column',
+    a: first ? node : target.leaf,
+    b: first ? target.leaf : node,
+    ratio: 0.5,
+  });
+  renderLayout(tab);
+}
+
+// Takes a pane out of its tab; a tab left empty disappears (without closing anything).
+function takeOutPane(pane) {
+  const tab = pane.tab;
+  pane.tab = null;
+  if (tab.layout === pane.leaf) { detachTab(tab); return; }
+  const parent = findParent(tab.layout, pane.leaf);
+  const sibling = parent.a === pane.leaf ? parent.b : parent.a;
+  replaceNode(tab, parent, sibling);
+  if (tab.focused === pane) tab.focused = termPanes(sibling)[0];
+  renderLayout(tab);
+}
+
+function closePane(pane) {
+  const tab = pane.tab;
+  if (!tab) return;
+  if (!isSplit(tab)) { closeTab(tab); return; }
+  takeOutPane(pane);
+  pane.dispose();
+  tab.focused?.focus();
+}
+
+// A split terminal goes to a tab of its own.
+function popOutPane(pane) {
+  if (!isSplit(pane.tab)) return;
+  takeOutPane(pane);
+  createTermTab(pane.leaf);
+}
+
+// Opens a new terminal for host (by default the same host) next to pane.
+function splitPane(pane, side, host = pane.host) {
+  if (!pane?.tab) return;
+  const fresh = createTerminalPane(hosts.find((x) => x.id === host.id) || host);
+  insertNextTo(pane, fresh.leaf, side);
+  setFocusedPane(fresh);
+  fresh.start();
+}
+
+// Alt+arrow: the nearest terminal in that direction.
+function focusNeighbor(dir) {
+  const cur = activeTab.focused;
+  const r = cur.root.getBoundingClientRect();
+  let best = null;
+  let bestDist = Infinity;
+  for (const p of termPanes(activeTab.layout)) {
+    if (p === cur) continue;
+    const q = p.root.getBoundingClientRect();
+    const inDir = { left: q.right <= r.left + 1, right: q.left >= r.right - 1, up: q.bottom <= r.top + 1, down: q.top >= r.bottom - 1 }[dir];
+    if (!inDir) continue;
+    const d = Math.hypot(q.left + q.width / 2 - (r.left + r.width / 2), q.top + q.height / 2 - (r.top + r.height / 2));
+    if (d < bestDist) { best = p; bestDist = d; }
+  }
+  if (best) best.focus();
+}
+
+$('#btn-split-right').addEventListener('click', () => activeTab?.terminal && splitPane(activeTab.focused, 'right'));
+$('#btn-split-down').addEventListener('click', () => activeTab?.terminal && splitPane(activeTab.focused, 'bottom'));
+
+// ---- dragging terminals: a tab, a split terminal's title bar, or a host from the sidebar ----
+
+const TERM_DRAG_TYPE = 'application/x-shellfish-terminal';
+let termDrag = null; // { tab } | { pane } | { host } while one is being dragged
+
+function startTermDrag(e, payload) {
+  termDrag = payload;
+  e.dataTransfer.effectAllowed = 'copyMove';
+  e.dataTransfer.setData(TERM_DRAG_TYPE, '1');
+}
+
+function endTermDrag() {
+  termDrag = null;
+  for (const z of document.querySelectorAll('.drop-zone')) z.classList.add('hidden');
+  $('#tabbar').classList.remove('drop-target');
+}
+// The drag source may already be gone from the page (a tab that was merged), so
+// drops also clean up themselves.
+document.addEventListener('dragend', endTermDrag, true);
+
+// The side of the pane nearest to the pointer.
+function dropSide(e, rect) {
+  const x = (e.clientX - rect.left) / rect.width;
+  const y = (e.clientY - rect.top) / rect.height;
+  const d = { left: x, right: 1 - x, top: y, bottom: 1 - y };
+  return Object.keys(d).reduce((a, b) => (d[b] < d[a] ? b : a));
+}
+
+function canDropOnPane(pane) {
+  if (!termDrag || !pane.tab) return false;
+  if (termDrag.pane) return termDrag.pane !== pane;
+  if (termDrag.tab) return termDrag.tab !== pane.tab;
+  return !!termDrag.host;
+}
+
+function dropOnPane(target, drag, side) {
+  if (drag.host) {
+    splitPane(target, side, drag.host);
+    return;
+  }
+  let moved;
+  if (drag.pane) {
+    takeOutPane(drag.pane);
+    moved = drag.pane;
+    insertNextTo(target, moved.leaf, side);
+  } else {
+    const node = drag.tab.layout;
+    moved = drag.tab.focused;
+    detachTab(drag.tab);
+    insertNextTo(target, node, side);
+  }
+  activateTab(target.tab);
+  setFocusedPane(moved);
+}
+
+function setupPaneDrop(pane) {
+  const { root, zone } = pane;
+  root.addEventListener('dragover', (e) => {
+    if (!canDropOnPane(pane)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = termDrag.host ? 'copy' : 'move';
+    zone.dataset.side = dropSide(e, root.getBoundingClientRect());
+    zone.classList.remove('hidden');
+  });
+  root.addEventListener('dragleave', (e) => { if (!root.contains(e.relatedTarget)) zone.classList.add('hidden'); });
+  root.addEventListener('drop', (e) => {
+    if (!canDropOnPane(pane)) return;
+    e.preventDefault();
+    const drag = termDrag;
+    const side = dropSide(e, root.getBoundingClientRect());
+    endTermDrag();
+    dropOnPane(pane, drag, side);
+  });
+}
+
+// On the tab bar: a split terminal gets its own tab, a host opens in a new tab.
+{
+  const bar = $('#tabbar');
+  const accepts = () => termDrag && (termDrag.host || (termDrag.pane && isSplit(termDrag.pane.tab)));
+  bar.addEventListener('dragover', (e) => {
+    if (!accepts()) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = termDrag.host ? 'copy' : 'move';
+    bar.classList.add('drop-target');
+  });
+  bar.addEventListener('dragleave', (e) => { if (!bar.contains(e.relatedTarget)) bar.classList.remove('drop-target'); });
+  bar.addEventListener('drop', (e) => {
+    if (!accepts()) return;
+    e.preventDefault();
+    const drag = termDrag;
+    endTermDrag();
+    if (drag.host) openTerminal(drag.host);
+    else popOutPane(drag.pane);
+  });
+}
+
+// ===========================================================================
+// Terminal output from the main process
 // ===========================================================================
 
 const shellHandlers = new Map(); // sessionId -> { data(d), closed(reason) }
@@ -803,16 +1130,45 @@ function registerShell(id, handler) {
 }
 
 function openTerminal(host) {
+  const pane = createTerminalPane(host);
+  createTermTab(pane.leaf);
+  pane.start();
+}
+
+// One terminal with its session. It lives in a tab's layout (pane.tab) and can move
+// between tabs; start() opens xterm and connects once it is in the page.
+function createTerminalPane(host) {
+  const pane = { host, tab: null, state: 'connecting', disposed: false };
+  pane.leaf = { pane };
   const overlay = el('div', { class: 'term-overlay hidden' });
   const termEl = el('div', { class: 'term' });
-  const banner = host.color
-    ? el('div', { class: 'env-banner' }, el('b', { text: host.label || 'Environment' }), el('span', { text: `${host.name} · ${hostLabel(host)}` }))
-    : null;
+  const tool = (text, title, fn) => el('button', { title, text, draggable: 'false', onclick: (e) => { e.stopPropagation(); fn(); } });
+  // Title bar: the environment banner for a coloured host, and when the tab is split
+  // the name, buttons and drag handle of each terminal.
+  const head = el('div', {
+    class: 'term-head',
+    draggable: 'true',
+    ondragstart: (e) => startTermDrag(e, isSplit(pane.tab) ? { pane } : { tab: pane.tab }),
+  },
+  el('span', { class: 'tab-dot' }),
+  host.color ? el('b', { text: host.label || 'Environment' }) : null,
+  el('span', { class: 'term-head-name', text: host.local ? 'Local terminal' : `${host.name} · ${hostLabel(host)}` }),
+  el('span', { class: 'term-head-tools' },
+    tool('◫', 'Split right (Ctrl+Shift+E)', () => splitPane(pane, 'right')),
+    tool('◫', 'Split down (Ctrl+Shift+O)', () => splitPane(pane, 'bottom')),
+    tool('↗', 'Move to its own tab', () => popOutPane(pane)),
+    tool('×', 'Close this terminal (Ctrl+Shift+W)', () => closePane(pane))));
+  head.title = 'Drag onto another terminal to move it there';
+  head.querySelectorAll('.term-head-tools button')[1].classList.add('rot');
   const cmdBar = host.local ? null : el('div', { class: 'cmd-bar' });
-  const view = el('div', { class: `term-wrap${host.color ? ' has-env' : ''}` }, banner, cmdBar, el('div', { class: 'term-area' }, termEl), overlay);
+  pane.zone = el('div', { class: 'drop-zone hidden' });
+  const root = el('div', { class: `term-pane term-wrap${host.color ? ' has-env' : ''}` }, head, cmdBar, el('div', { class: 'term-area' }, termEl), overlay, pane.zone);
+  pane.root = root;
   const termBg = host.color ? tint('#0f1216', host.color, 0.07) : '#0f1216';
-  if (host.color) { applyEnvColor(view, host); view.style.setProperty('--term-bg', termBg); }
-  const tab = createTab({ title: host.name, kind: host.local ? 'local' : 'ssh', view, host });
+  if (host.color) { applyEnvColor(root, host); root.style.setProperty('--term-bg', termBg); }
+  root.addEventListener('focusin', () => setFocusedPane(pane));
+  root.addEventListener('mousedown', () => setFocusedPane(pane));
+  setupPaneDrop(pane);
 
   const term = new Terminal({
     cursorBlink: true,
@@ -827,18 +1183,23 @@ function openTerminal(host) {
   });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
-  term.open(termEl);
-  tab.term = term;
+  pane.term = term;
 
   let sessionId = null;
   let closedByUser = false;
+  let resizeObserver = null;
 
   const doFit = () => {
-    if (!view.classList.contains('active')) return;
+    if (!pane.tab || !pane.tab.view.classList.contains('active')) return;
     try { fit.fit(); } catch { /* not laid out yet */ }
   };
-  tab.onShow = () => { doFit(); term.focus(); };
-  new ResizeObserver(doFit).observe(termEl);
+  pane.fit = doFit;
+  pane.focus = () => term.focus();
+  pane.setState = (state) => {
+    pane.state = state;
+    head.dataset.state = state;
+    if (pane.tab) updateTabState(pane.tab);
+  };
 
   term.onData((d) => { if (sessionId) api.ssh.write(sessionId, d); });
 
@@ -885,7 +1246,7 @@ function openTerminal(host) {
         onclick: saveCommandFromTerminal,
       }));
   }
-  tab.refreshCommands = renderCommandBar;
+  pane.refreshCommands = renderCommandBar;
   renderCommandBar();
   term.onResize(({ cols, rows }) => { if (sessionId) api.ssh.resize(sessionId, cols, rows); });
 
@@ -910,13 +1271,13 @@ function openTerminal(host) {
         el('div', { text: message }),
         el('div', { class: 'row' },
           el('button', { class: 'btn primary', text: host.local ? 'Restart' : 'Reconnect', onclick: connect }),
-          el('button', { class: 'btn', text: 'Close tab', onclick: () => closeTab(tab) }))));
+          el('button', { class: 'btn', text: 'Close', onclick: () => closePane(pane) }))));
     overlay.classList.remove('hidden');
   }
 
   async function connect() {
     overlay.classList.add('hidden');
-    tab.setState('connecting');
+    pane.setState('connecting');
     doFit();
     let res;
     if (host.local) {
@@ -926,38 +1287,49 @@ function openTerminal(host) {
       term.write(`\x1b[90mConnecting to ${hostLabel(host)}${via.length ? ` via ${via.join(' → ')}` : ''}…\x1b[0m\r\n`);
       res = await connectWithPrompts('ssh', host, { cols: term.cols, rows: term.rows });
     }
-    if (!tabs.includes(tab)) { if (res.ok) { earlyShellEvents.delete(res.id); api.close(res.id); } return; }
+    if (pane.disposed) { if (res.ok) { earlyShellEvents.delete(res.id); api.close(res.id); } return; }
     if (!res.ok) {
-      tab.setState('error');
+      pane.setState('error');
       if (!res.cancelled) term.write(`\x1b[31m${res.message}\x1b[0m\r\n`);
       showOverlay(res.cancelled ? 'Connection cancelled.' : host.local ? res.message : `Connection failed: ${res.message}`);
       return;
     }
     sessionId = res.id;
-    tab.setState('connected');
+    pane.setState('connected');
     registerShell(sessionId, {
       data: (d) => term.write(d),
       closed: (reason) => {
         shellHandlers.delete(sessionId);
         sessionId = null;
         if (closedByUser) return;
-        tab.setState('error');
-        if (host.local) { closeTab(tab); return; } // `exit` in a local shell closes its tab, like other terminals
+        pane.setState('error');
+        if (host.local) { closePane(pane); return; } // `exit` in a local shell closes it, like other terminals
         term.write(`\r\n\x1b[90m[Connection closed${reason ? `: ${reason}` : ''}]\x1b[0m\r\n`);
         showOverlay('Disconnected.');
       },
     });
     api.ssh.resize(sessionId, term.cols, term.rows);
-    term.focus();
+    if (pane.tab?.focused === pane) term.focus();
   }
 
-  tab.onClose = () => {
+  pane.start = () => {
+    term.open(termEl);
+    resizeObserver = new ResizeObserver(doFit);
+    resizeObserver.observe(termEl);
+    if (pane.tab?.focused === pane) term.focus();
+    connect();
+  };
+
+  pane.dispose = () => {
+    if (pane.disposed) return;
+    pane.disposed = true;
     closedByUser = true;
+    resizeObserver?.disconnect();
     if (sessionId) { shellHandlers.delete(sessionId); api.close(sessionId); }
     term.dispose();
   };
 
-  connect();
+  return pane;
 }
 
 // ===========================================================================
@@ -966,6 +1338,7 @@ function openTerminal(host) {
 
 const DRAG_TYPE = 'application/x-shellfish-files';
 let dragSource = null; // the FilePane a drag started from
+let cutFiles = null; // { pane, dir, names } after Ctrl+X, until pasted with Ctrl+V
 
 class FilePane {
   constructor({ title, subtitle, backend, pathlib, onActivateFiles, onDropFiles, onDropOsFiles }) {
@@ -999,6 +1372,7 @@ class FilePane {
           tool('⟳', 'Refresh (F5)', () => this.refresh()),
           tool('+', 'New folder', () => this.mkdir()),
           tool('✎', 'Rename (F2)', () => this.rename()),
+          tool('↪', 'Move to another folder (F6). Or drag onto a folder, or Ctrl+X and Ctrl+V', () => this.moveDialog()),
           tool('🗑', 'Delete (Del)', () => this.remove()))),
       this.pathInput,
       this.tableWrap,
@@ -1074,13 +1448,16 @@ class FilePane {
     this.view = this.sorted();
     const rows = [];
     if (this.pathlib.parent(this.path) !== this.path) {
-      rows.push(el('tr', { class: 'dir up', ondblclick: () => this.navigate(this.pathlib.parent(this.path)) },
-        el('td', { class: 'c-name' }, el('span', { class: 'ico', text: '↰' }), '..'), el('td'), el('td'), el('td')));
+      const up = el('tr', { class: 'dir up', ondblclick: () => this.navigate(this.pathlib.parent(this.path)) },
+        el('td', { class: 'c-name' }, el('span', { class: 'ico', text: '↰' }), '..'), el('td'), el('td'), el('td'));
+      this.dropInto(up, () => this.pathlib.parent(this.path));
+      rows.push(up);
     }
+    const cut = cutFiles && cutFiles.pane === this && cutFiles.dir === this.path ? cutFiles.names : [];
     for (const entry of this.view) {
       const hidden = entry.name.startsWith('.');
       const tr = el('tr', {
-        class: [entry.isDir ? 'dir' : 'file', hidden ? 'dotfile' : '', this.selected.has(entry.name) ? 'selected' : ''].join(' '),
+        class: [entry.isDir ? 'dir' : 'file', hidden ? 'dotfile' : '', this.selected.has(entry.name) ? 'selected' : '', cut.includes(entry.name) ? 'cut' : ''].join(' '),
         draggable: 'true',
         dataset: { name: entry.name },
         onclick: (e) => this.onRowClick(e, entry),
@@ -1096,6 +1473,7 @@ class FilePane {
       el('td', { class: 'c-size', text: entry.isDir ? '' : fmtSize(entry.size) }),
       el('td', { class: 'c-date', text: fmtDate(entry.mtime) }),
       el('td', { class: 'c-mode', text: fmtMode(entry.mode, entry.isDir) }));
+      if (entry.isDir) this.dropInto(tr, () => this.full(entry.name), entry.name);
       rows.push(tr);
     }
     this.tbody.replaceChildren(...rows);
@@ -1108,6 +1486,7 @@ class FilePane {
     const dirs = this.entries.length - files;
     let s = `${dirs} folder${dirs === 1 ? '' : 's'}, ${files} file${files === 1 ? '' : 's'}`;
     if (sel.length) s += `  ·  ${sel.length} selected (${fmtSize(sel.reduce((n, x) => n + (x.isDir ? 0 : x.size), 0))})`;
+    if (cutFiles && cutFiles.pane === this) s += `  ·  ${cutFiles.names.length} cut: open the target folder and press Ctrl+V`;
     this.status.textContent = s;
   }
 
@@ -1154,7 +1533,11 @@ class FilePane {
     else if (e.key === 'Delete') this.remove();
     else if (e.key === 'F2') this.rename();
     else if (e.key === 'F5') this.refresh();
+    else if (e.key === 'F6') this.moveDialog();
     else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) this.select(new Set(names));
+    else if (e.key.toLowerCase() === 'x' && (e.ctrlKey || e.metaKey)) this.cut();
+    else if (e.key.toLowerCase() === 'v' && (e.ctrlKey || e.metaKey)) this.paste();
+    else if (e.key === 'Escape' && cutFiles?.pane === this) { cutFiles = null; this.render(); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const cur = names.indexOf(this.anchor);
       const next = Math.max(0, Math.min(names.length - 1, cur + (e.key === 'ArrowDown' ? 1 : -1)));
@@ -1205,12 +1588,104 @@ class FilePane {
     this.refresh();
   }
 
+  // ---- moving within this side (a rename: nothing is copied) ----
+
+  // Moves `names` from folder fromDir into toDir. Never overwrites: items that already
+  // exist in the target are skipped (an SFTP rename cannot replace a file anyway).
+  async moveEntries(fromDir, names, toDir) {
+    if (!names.length) return false;
+    let target;
+    try {
+      target = await call(this.backend.list(toDir));
+    } catch (e) {
+      alertError('Cannot move there', e);
+      return false;
+    }
+    if (target.path === fromDir) return false;
+    const src = (n) => this.pathlib.join(fromDir, n);
+    const inside = names.find((n) => target.path === src(n) || target.path.startsWith(src(n) + this.pathlib.sep));
+    if (inside) {
+      alertError('Cannot move', `"${inside}" cannot be moved into itself.`);
+      return false;
+    }
+    const taken = names.filter((n) => target.entries.some((x) => x.name === n));
+    const todo = names.filter((n) => !taken.includes(n));
+    if (taken.length) {
+      const msg = `${taken.length === 1 ? `"${taken[0]}" already exists` : `${taken.length} items already exist`} in ${target.path}.`;
+      if (!todo.length) {
+        alertError('Cannot move', `${msg} Rename or delete ${taken.length === 1 ? 'it' : 'them'} first.`);
+        return false;
+      }
+      const ok = await confirmDialog({ title: 'Move', message: `${msg} ${taken.length === 1 ? 'It is' : 'They are'} skipped. Move the other ${todo.length}?`, okText: 'Move' });
+      if (!ok) return false;
+    }
+    const failed = [];
+    for (const n of todo) {
+      try {
+        await call(this.backend.rename(src(n), this.pathlib.join(target.path, n)));
+      } catch (e) { failed.push(`${n}: ${e.message}`); }
+    }
+    await this.refresh();
+    if (failed.length) alertError('Could not move everything', failed.join('\n'));
+    return true;
+  }
+
+  async moveDialog() {
+    const names = [...this.selected];
+    if (!names.length) return;
+    const dest = await promptDialog({
+      title: 'Move to folder',
+      message: `Move ${names.length === 1 ? `"${names[0]}"` : `${names.length} items`} to this folder (a full path, or relative to the current folder):`,
+      value: this.path,
+      okText: 'Move',
+      cursorEnd: true,
+    });
+    const d = dest && dest.trim();
+    if (!d) return;
+    await this.moveEntries(this.path, names, this.pathlib.isAbs(d) ? d : this.pathlib.join(this.path, d));
+  }
+
+  cut() {
+    if (!this.selected.size) return;
+    const other = cutFiles && cutFiles.pane !== this ? cutFiles.pane : null;
+    cutFiles = { pane: this, dir: this.path, names: [...this.selected] };
+    this.render();
+    other?.render(); // only one pane holds cut files at a time
+  }
+
+  async paste() {
+    if (!cutFiles || cutFiles.pane !== this) return;
+    const { dir, names } = cutFiles;
+    cutFiles = null;
+    if (!(await this.moveEntries(dir, names, this.path))) this.render();
+  }
+
+  // Dropping this pane's own selection onto a folder row moves it into that folder.
+  dropInto(tr, targetDir, name = null) {
+    const ok = () => dragSource === this && !(name && this.selected.has(name));
+    tr.addEventListener('dragover', (e) => {
+      if (!ok()) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      tr.classList.add('drop-into');
+    });
+    tr.addEventListener('dragleave', (e) => { if (!tr.contains(e.relatedTarget)) tr.classList.remove('drop-into'); });
+    tr.addEventListener('drop', (e) => {
+      tr.classList.remove('drop-into');
+      if (!ok()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragSource = null;
+      this.moveEntries(this.path, [...this.selected], targetDir());
+    });
+  }
+
   // ---- drag & drop ----
 
   onDragStart(e, entry) {
     if (!this.selected.has(entry.name)) this.select(new Set([entry.name]));
     dragSource = this;
-    e.dataTransfer.effectAllowed = 'copy';
+    e.dataTransfer.effectAllowed = 'copyMove';
     e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(this.selectedEntries().map((x) => x.name)));
   }
 

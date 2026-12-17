@@ -25,12 +25,19 @@
   </aside>
 
   <main id="main">
-    <nav id="tabbar"></nav>
+    <div id="tabstrip">
+      <nav id="tabbar"></nav>
+      <div id="tab-actions" class="hidden">
+        <button id="btn-split-right" class="btn small icon" title="Split right: open this host again next to it (Ctrl+Shift+E)&#10;Or drag a host from the sidebar, or another tab, onto the terminal">◫</button>
+        <button id="btn-split-down" class="btn small icon rot" title="Split down: open this host again below it (Ctrl+Shift+O)&#10;Or drag a host from the sidebar, or another tab, onto the terminal">◫</button>
+      </div>
+    </div>
     <section id="tabviews">
       <div id="welcome" class="welcome">
         <h1>Shellfish</h1>
         <p>Click a saved host to open a terminal, or use <b>SFTP</b> to browse and transfer files.</p>
         <p class="muted">Add a host with <b>+ New</b>. Everything is stored locally in a JSON file on this machine.</p>
+        <p class="muted">Terminals side by side: drag a tab, or a host from the sidebar, onto an open terminal. Or use the split buttons at the right of the tab bar.</p>
       </div>
     </section>
   </main>
