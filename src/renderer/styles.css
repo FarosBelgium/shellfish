@@ -240,6 +240,21 @@ body.resizing-rows, body.resizing-rows * { cursor: row-resize !important; }
 .cmd-chip.add { color: var(--muted); border-style: dashed; font-family: var(--font); }
 .cmd-chip.group { background: var(--bg); border-style: dotted; border-color: #4a5566; }
 .cmd-chip.group:hover { border-color: var(--accent); }
+.cmd-chip.folder { font-family: var(--font); border-color: #4a5566; }
+.cmd-folder-icon { margin-right: 5px; font-size: 11px; }
+.cmd-folder-count { color: var(--muted); font-size: 11px; }
+.cmd-menu {
+  position: fixed; z-index: 50; min-width: 200px; max-width: 420px; max-height: 60vh; overflow-y: auto;
+  display: flex; flex-direction: column; padding: 4px;
+  background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+}
+.cmd-menu-item {
+  background: none; border: 0; border-radius: 4px; color: var(--text); text-align: left; cursor: pointer;
+  padding: 5px 10px; font: 12px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.cmd-menu-item:hover, .cmd-menu-item:focus-visible { background: var(--bg-3); outline: none; }
+.cmd-menu-item:first-child { font-family: var(--font); font-weight: 600; }
+.cmd-menu-sep { height: 1px; background: var(--line); margin: 4px 2px; }
 .cmd-sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 2px; }
 .cmd-run-icon { color: var(--ok); font-size: 9px; margin-right: 5px; vertical-align: 1px; }
 .term-overlay, .pane-overlay {
@@ -341,6 +356,8 @@ th.c-size { text-align: right; }
 .cmd-list { display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .cmd-list:empty { display: none; }
 .cmd-row { display: grid; grid-template-columns: auto 150px 1fr auto auto auto; gap: 6px; align-items: start; }
+.cmd-names { display: flex; flex-direction: column; gap: 4px; }
+.cmd-row .cmd-folder { font-size: 11px; padding: 3px 8px; }
 .drag-handle { cursor: grab; color: var(--muted); padding: 6px 2px; font-size: 14px; line-height: 1; }
 .drag-handle:hover { color: var(--text); }
 .cmd-row.dragging, .cmd-chip.dragging { opacity: .4; }

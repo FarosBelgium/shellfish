@@ -224,7 +224,8 @@ class Store {
   }
 }
 
-// Saved commands: [{ name, command, run }]. `run` = press Enter after pasting.
+// Saved commands: [{ name, command, run, folder }]. `run` = press Enter after pasting;
+// commands with the same `folder` share one button (a menu) in the command bar.
 function cleanCommands(list) {
   if (!Array.isArray(list)) return [];
   return list
@@ -232,9 +233,10 @@ function cleanCommands(list) {
       name: str(c && c.name).slice(0, 60),
       command: typeof (c && c.command) === 'string' ? c.command.replace(/\r\n?/g, '\n').replace(/\n+$/, '').slice(0, 10000) : '',
       run: !!(c && c.run),
+      folder: str(c && c.folder).slice(0, 40),
     }))
     .filter((c) => c.command.trim())
-    .map((c) => ({ ...c, name: c.name || c.command.split('\n')[0].slice(0, 40) }))
+    .map(({ folder, ...c }) => ({ ...c, name: c.name || c.command.split('\n')[0].slice(0, 40), ...(folder ? { folder } : {}) }))
     .slice(0, 100);
 }
 

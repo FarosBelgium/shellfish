@@ -570,6 +570,59 @@ app.whenReady().then(async () => {
     })()`);
     await until(() => store.listGroups()['Cmd / Sub'].commands[0].name === 'Renamed', 5000, 'group saved');
   });
+  await test('command folders: one button with a menu, each command on its own, "Run all" runs them in order', async () => {
+    const h = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'folder-host', port: target.port, password: 'target-pass', commands: [
+      { name: 'Loose', command: 'echo loose' },
+      { name: 'First', command: 'echo first', folder: 'Deploy' },
+      { name: 'Other', command: 'echo other', folder: 'Logs' },
+      { name: 'Second', command: 'echo second', folder: 'Deploy' },
+    ] });
+    await js('loadHosts()');
+    await js(`openTerminal(hosts.find(x => x.id === '${h.id}'))`);
+    await until(() => termText().then((t) => t.includes('Welcome to target')), 10000, 'banner');
+    const bar = () => js(`[...document.querySelectorAll('.tabview.active .cmd-chip[data-scope]')].map(c => c.textContent + '=' + c.dataset.index)`);
+    let chips = await bar();
+    assert(JSON.stringify(chips) === JSON.stringify(['Loose=0', '📁Deploy 2 ▾=1,3', '📁Logs 1 ▾=2']), `bar: ${chips}`);
+    await js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.textContent.startsWith('📁Deploy')).click()`);
+    const items = await js(`[...document.querySelectorAll('.cmd-menu .cmd-menu-item')].map(b => b.textContent)`);
+    assert(JSON.stringify(items) === JSON.stringify(['▶Run all (2)', 'First', 'Second']), `menu: ${items}`);
+    await js(`[...document.querySelectorAll('.cmd-menu .cmd-menu-item')].find(b => b.textContent === 'Second').click()`);
+    assert(!(await js(`!!document.querySelector('.cmd-menu')`)), 'menu should close after a click');
+    await js(`activeTab.term.paste('\\r')`);
+    await until(() => termText().then((t) => t.includes('target says: echo second')), 5000, 'single command from the folder');
+    await js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.textContent.startsWith('📁Deploy')).click()`);
+    await js(`document.querySelector('.cmd-menu .cmd-menu-item').click()`);
+    await until(() => termText().then((t) => /target says: echo first[\s\S]*target says: echo second[\s\S]*$/.test(t) && t.split('target says: echo second').length === 3), 5000, 'run all, in order');
+    // Escape closes an open menu.
+    await js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.textContent.startsWith('📁Logs')).click()`);
+    await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+    assert(!(await js(`!!document.querySelector('.cmd-menu')`)), 'Escape should close the menu');
+    // Dragging the folder button moves all its commands, which end up together.
+    await js(`(() => {
+      const bar = document.querySelector('.tabview.active .cmd-bar');
+      const chip = (t) => [...bar.querySelectorAll('.cmd-chip')].find(c => c.textContent.startsWith(t));
+      const src = chip('📁Deploy'), dst = chip('Loose');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      const r = dst.getBoundingClientRect();
+      dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.left + 2, clientY: r.top + 2 }));
+      src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    })()`);
+    await until(() => store.getHost(h.id).commands.map((c) => c.name).join() === 'First,Second,Loose,Other', 5000, `folder moved (got ${store.getHost(h.id).commands.map((c) => c.name)})`);
+    await js('closeTab(activeTab)');
+  });
+  await test('host editor saves a command\'s folder', async () => {
+    await js(`(() => {
+      openHostEditor(hosts.find(x => x.name === 'folder-host'));
+      const row = [...document.querySelectorAll('#cmd-list .cmd-row')].find(r => r.querySelector('.cmd-name').value === 'Loose');
+      row.querySelector('.cmd-folder').value = ' Logs ';
+      window.__folderOptions = [...document.querySelectorAll('#folder-options option')].map(o => o.value);
+      document.querySelector('#host-form [type=submit]').click();
+    })()`);
+    await until(() => js(`hosts.find(x => x.name === 'folder-host').commands.find(c => c.name === 'Loose').folder === 'Logs'`), 5000, 'folder saved');
+    const opts = await js('window.__folderOptions');
+    assert(opts.includes('Deploy') && opts.includes('Logs'), `folder suggestions: ${opts}`);
+  });
   await test('become root after login: types sudo su - and answers sudo with the saved password', async () => {
     const h = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'root-host', port: target.port, password: 'target-pass', becomeRoot: true });
     const sender = makeSender();

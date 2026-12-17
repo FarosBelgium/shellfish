@@ -546,6 +546,7 @@ function openHostEditor(h, { duplicate = false, group = '' } = {}) {
   f.rootCommand.value = h?.rootCommand || '';
   f.rootCommand.disabled = !f.becomeRoot.checked;
   $('#cmd-list').replaceChildren(...(h?.commands || []).map((c) => commandRow(c)));
+  fillFolderOptions();
   renderInheritedCommands();
   const auth = h?.authType || 'password';
   form.querySelector(`input[name=authType][value=${auth}]`).checked = true;
@@ -605,10 +606,12 @@ function sortable(container, selector, { axis = 'y', onDrop = null } = {}) {
   });
 }
 
-function commandRow(c = { name: '', command: '', run: false }) {
+function commandRow(c = { name: '', command: '', run: false, folder: '' }) {
   const row = el('div', { class: 'cmd-row' },
     el('span', { class: 'drag-handle', draggable: 'true', title: 'Drag to reorder', text: '⠿' }),
-    el('input', { class: 'cmd-name', placeholder: 'Name, e.g. Disk usage', value: c.name, maxlength: '60', spellcheck: 'false' }),
+    el('div', { class: 'cmd-names' },
+      el('input', { class: 'cmd-name', placeholder: 'Name, e.g. Disk usage', value: c.name, maxlength: '60', spellcheck: 'false' }),
+      el('input', { class: 'cmd-folder', placeholder: '📁 Folder (optional)', value: c.folder || '', maxlength: '40', spellcheck: 'false', list: 'folder-options', title: 'Commands with the same folder share one button in the terminal, with "Run all" to run them one after the other' })),
     el('textarea', { class: 'cmd-text', rows: String(Math.min(4, Math.max(1, c.command.split('\n').length))), placeholder: 'Command, e.g. df -h', spellcheck: 'false' }),
     el('label', { class: 'cmd-run', title: 'Press Enter after pasting, so the command runs immediately' },
       el('input', { type: 'checkbox', class: 'cmd-run-box', checked: c.run }), 'Run'),
@@ -618,12 +621,34 @@ function commandRow(c = { name: '', command: '', run: false }) {
   return row;
 }
 
+// The open folder menu of a command bar (one at a time, closed by a click elsewhere or Escape).
+let openCmdMenu = null;
+function closeCmdMenu() {
+  openCmdMenu?.remove();
+  openCmdMenu = null;
+}
+document.addEventListener('mousedown', (e) => {
+  if (openCmdMenu && !openCmdMenu.contains(e.target) && !e.target.closest?.('.cmd-chip.folder')) closeCmdMenu();
+}, true);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && openCmdMenu) { e.stopPropagation(); closeCmdMenu(); } }, true);
+window.addEventListener('resize', closeCmdMenu);
+
 function readCommandRows(list = $('#cmd-list')) {
   return [...list.querySelectorAll('.cmd-row')].map((row) => ({
     name: row.querySelector('.cmd-name').value,
     command: row.querySelector('.cmd-text').value,
     run: row.querySelector('.cmd-run-box').checked,
+    folder: row.querySelector('.cmd-folder').value.trim(),
   })).filter((c) => c.command.trim());
+}
+
+// Folder names already in use, offered when typing a folder.
+function fillFolderOptions() {
+  const names = new Set();
+  for (const list of [...hosts.map((h) => h.commands || []), ...Object.values(groupSettings).map((g) => g.commands || [])]) {
+    for (const c of list) if (c.folder) names.add(c.folder);
+  }
+  $('#folder-options').replaceChildren(...[...names].sort().map((n) => el('option', { value: n })));
 }
 
 for (const [btn, list] of [['#btn-add-cmd', '#cmd-list'], ['#btn-add-group-cmd', '#group-cmd-list']]) {
@@ -662,6 +687,7 @@ function openGroupEditor(path) {
   $('#group-form-info').textContent = `Shown in the terminal of every host in this group${hasSub ? ' and its subgroups' : ''} (${inGroup.length} host${inGroup.length === 1 ? '' : 's'}), after the host's own commands.`;
   $('#group-form-error').textContent = '';
   $('#group-cmd-list').replaceChildren(...(groupSettings[path]?.commands || []).map((c) => commandRow(c)));
+  fillFolderOptions();
   $('#group-modal').classList.remove('hidden');
   if (!$('#group-cmd-list').children.length) $('#btn-add-group-cmd').click();
 }
@@ -887,6 +913,7 @@ function createTab({ title, kind, view, host, draggable = false }) {
 
 function activateTab(tab) {
   activeTab = tab;
+  closeCmdMenu();
   for (const t of tabs) {
     t.button.classList.toggle('active', t === tab);
     t.view.classList.toggle('active', t === tab);
@@ -1361,20 +1388,75 @@ function createTerminalPane(host) {
     return [{ scope: 'host', commands: h.commands || [] }, ...groupCommandSets(h.group).map((g) => ({ scope: `group:${g.path}`, ...g }))];
   };
 
+  // Runs the commands one after the other, as if typed: each is pasted and Enter pressed.
+  function runAll(cmds) {
+    if (!sessionId) return;
+    for (const c of cmds) {
+      term.paste(c.command);
+      api.ssh.write(sessionId, '\r');
+    }
+    term.focus();
+  }
+
+  const editSet = (set) => (set.path ? openGroupEditor(set.path) : openHostEditor(currentHost()));
+
+  // A folder's button opens a menu: "Run all", then its commands.
+  function openFolderMenu(chip, set, folder, cmds) {
+    closeCmdMenu();
+    const item = (content, title, onclick) => el('button', {
+      class: 'cmd-menu-item', title, onclick: () => { closeCmdMenu(); onclick(); },
+      oncontextmenu: (e) => { e.preventDefault(); closeCmdMenu(); editSet(set); },
+    }, ...content);
+    const menu = el('div', { class: 'cmd-menu', role: 'menu' },
+      item([el('span', { class: 'cmd-run-icon', text: '▶' }), `Run all (${cmds.length})`],
+        `Runs these one after the other:\n\n${cmds.map((c) => c.command).join('\n')}`, () => runAll(cmds)),
+      el('div', { class: 'cmd-menu-sep' }),
+      ...cmds.map((c) => item([c.run ? el('span', { class: 'cmd-run-icon', text: '▶' }) : null, c.name].filter(Boolean),
+        `${c.command}\n\n${c.run ? 'Click to paste and run' : 'Click to paste (then press Enter to run)'}`, () => pasteCommand(c))));
+    menu.dataset.folder = folder;
+    document.body.append(menu);
+    const r = chip.getBoundingClientRect();
+    menu.style.left = `${Math.min(r.left, window.innerWidth - menu.offsetWidth - 8)}px`;
+    menu.style.top = `${r.bottom + 4}px`;
+    openCmdMenu = menu;
+  }
+
   function renderCommandBar() {
     if (!cmdBar) return;
+    closeCmdMenu();
     const sets = commandSets();
     const chips = [];
     for (const set of sets) {
       if (chips.length && set.commands.length) chips.push(el('span', { class: 'cmd-sep' }));
-      set.commands.forEach((c, i) => chips.push(el('button', {
-        class: `cmd-chip${c.run ? ' run' : ''}${set.path ? ' group' : ''}`,
-        draggable: 'true',
-        dataset: { scope: set.scope, index: String(i) },
-        title: `${set.path ? `From group ${set.path}\n\n` : ''}${c.command}\n\n${c.run ? 'Click to paste and run' : 'Click to paste (then press Enter to run)'} · drag to reorder · right-click to edit`,
-        onclick: () => pasteCommand(c),
-        oncontextmenu: (e) => { e.preventDefault(); if (set.path) openGroupEditor(set.path); else openHostEditor(currentHost()); },
-      }, c.run ? el('span', { class: 'cmd-run-icon', text: '▶' }) : null, c.name)));
+      const from = set.path ? `From group ${set.path}\n\n` : '';
+      const done = new Set();
+      set.commands.forEach((c, i) => {
+        if (!c.folder) {
+          chips.push(el('button', {
+            class: `cmd-chip${c.run ? ' run' : ''}${set.path ? ' group' : ''}`,
+            draggable: 'true',
+            dataset: { scope: set.scope, index: String(i) },
+            title: `${from}${c.command}\n\n${c.run ? 'Click to paste and run' : 'Click to paste (then press Enter to run)'} · drag to reorder · right-click to edit`,
+            onclick: () => pasteCommand(c),
+            oncontextmenu: (e) => { e.preventDefault(); editSet(set); },
+          }, c.run ? el('span', { class: 'cmd-run-icon', text: '▶' }) : null, c.name));
+          return;
+        }
+        if (done.has(c.folder)) return;
+        done.add(c.folder);
+        // One button for the whole folder, where its first command is.
+        const idx = set.commands.map((x, j) => (x.folder === c.folder ? j : -1)).filter((j) => j >= 0);
+        const cmds = idx.map((j) => set.commands[j]);
+        const chip = el('button', {
+          class: `cmd-chip folder${set.path ? ' group' : ''}`,
+          draggable: 'true',
+          dataset: { scope: set.scope, index: idx.join(',') },
+          title: `${from}Folder ${c.folder}: ${cmds.map((x) => x.name).join(', ')}\n\nClick for its commands and "Run all" · drag to reorder · right-click to edit`,
+          onclick: () => (openCmdMenu?.dataset.folder === c.folder ? closeCmdMenu() : openFolderMenu(chip, set, c.folder, cmds)),
+          oncontextmenu: (e) => { e.preventDefault(); editSet(set); },
+        }, el('span', { class: 'cmd-folder-icon', text: '📁' }), c.folder, el('span', { class: 'cmd-folder-count', text: ` ${cmds.length} ▾` }));
+        chips.push(chip);
+      });
     }
     cmdBar.replaceChildren(...chips,
       el('button', {
@@ -1389,7 +1471,8 @@ function createTerminalPane(host) {
   async function saveChipOrder(chip) {
     const scope = chip.dataset.scope;
     const set = commandSets().find((s) => s.scope === scope);
-    const order = [...cmdBar.querySelectorAll('.cmd-chip[data-scope]')].filter((c) => c.dataset.scope === scope).map((c) => Number(c.dataset.index));
+    // A folder's button stands for all its commands (data-index "2,5").
+    const order = [...cmdBar.querySelectorAll('.cmd-chip[data-scope]')].filter((c) => c.dataset.scope === scope).flatMap((c) => c.dataset.index.split(',').map(Number));
     if (!set || order.every((n, i) => n === i)) return;
     const commands = order.map((i) => set.commands[i]).filter(Boolean);
     try {
