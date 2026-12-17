@@ -503,6 +503,106 @@ app.whenReady().then(async () => {
     await js('closeTab(activeTab)');
   });
 
+  console.log('\nGroup commands, reordering, become root');
+  await test('group commands show in the terminal of hosts in that group and its subgroups, after the host\'s own', async () => {
+    const hCmd = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'cmd-host', group: 'Cmd / Sub', port: target.port, password: 'target-pass', commands: [{ name: 'Own', command: 'echo own' }] });
+    store.saveGroup('Cmd', { commands: [{ name: 'Top A', command: 'echo topa' }, { name: 'Top B', command: 'echo topb' }] });
+    store.saveGroup('Cmd/Sub', { commands: [{ name: 'Sub', command: 'echo sub', run: true }] });
+    await js('loadHosts()');
+    const sidebar = await js(`document.querySelector('.group-row[data-group="Cmd"] .group-cmds').textContent`);
+    assert(sidebar === '>_ 2', `group command count in the sidebar: ${sidebar}`);
+    await js(`openTerminal(hosts.find(x => x.id === '${hCmd.id}'))`);
+    await until(() => termText().then((t) => t.includes('Welcome to target')), 10000, 'banner');
+    const chips = await js(`[...document.querySelectorAll('.tabview.active .cmd-chip[data-scope]')].map(c => c.dataset.scope + ':' + c.textContent)`);
+    assert(JSON.stringify(chips) === JSON.stringify(['host:Own', 'group:Cmd / Sub:▶Sub', 'group:Cmd:Top A', 'group:Cmd:Top B']), `chips: ${chips}`);
+    await js(`[...document.querySelectorAll('.tabview.active .cmd-chip')].find(c => c.textContent === '▶Sub').click()`);
+    await until(() => termText().then((t) => t.includes('target says: echo sub')), 5000, 'group command ran');
+  });
+  await test('drag a command chip to reorder: saved for the group', async () => {
+    await js(`(() => {
+      const bar = document.querySelector('.tabview.active .cmd-bar');
+      const chip = (t) => [...bar.querySelectorAll('.cmd-chip')].find(c => c.textContent === t);
+      const src = chip('Top B'), dst = chip('Top A');
+      const dt = new DataTransfer();
+      src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      const r = dst.getBoundingClientRect();
+      dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: r.left + 2, clientY: r.top + 2 }));
+      // A chip of another scope is not a place to drop.
+      const own = chip('Own').getBoundingClientRect();
+      chip('Own').dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: own.left + 2, clientY: own.top + 2 }));
+      src.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+    })()`);
+    await until(() => (store.listGroups().Cmd.commands[0].name === 'Top B'), 5000, 'order saved');
+    assert(store.listGroups().Cmd.commands.map((c) => c.name).join() === 'Top B,Top A', 'group order');
+    await until(() => js(`[...document.querySelectorAll('.tabview.active .cmd-chip[data-scope]')].map(c => c.textContent).join()`).then((t) => t === 'Own,▶Sub,Top B,Top A'), 5000, 'bar re-rendered in the new order');
+    await js('closeTab(activeTab)');
+  });
+  await test('host editor: drag ⠿ reorders commands, shows group commands, group editor saves', async () => {
+    const r = await js(`(() => {
+      openHostEditor(hosts.find(x => x.name === 'cmd-host'));
+      document.querySelector('#btn-add-cmd').click();
+      const rows = () => [...document.querySelectorAll('#cmd-list .cmd-row')];
+      rows()[1].querySelector('.cmd-name').value = 'Second';
+      rows()[1].querySelector('.cmd-text').value = 'echo second';
+      const dt = new DataTransfer();
+      rows()[1].querySelector('.drag-handle').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+      const b = rows()[0].getBoundingClientRect();
+      rows()[0].dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.left + 5, clientY: b.top + 2 }));
+      rows()[0].dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: dt }));
+      return { order: readCommandRows().map(c => c.name), inherited: document.querySelector('#cmd-inherited').textContent };
+    })()`);
+    assert(r.order.join() === 'Second,Own', `editor order: ${r.order}`);
+    assert(/1 command from group Cmd \/ Sub/.test(r.inherited) && /2 commands from group Cmd /.test(r.inherited), `inherited line: ${r.inherited}`);
+    await js(`document.querySelector('#host-form [type=submit]').click()`);
+    await until(() => js(`hosts.find(x => x.name === 'cmd-host').commands.map(c => c.name).join() === 'Second,Own'`), 5000, 'host order saved');
+    await js(`(() => {
+      openGroupEditor('Cmd / Sub');
+      document.querySelector('#group-cmd-list .cmd-name').value = 'Renamed';
+      document.querySelector('#group-form [type=submit]').click();
+    })()`);
+    await until(() => store.listGroups()['Cmd / Sub'].commands[0].name === 'Renamed', 5000, 'group saved');
+  });
+  await test('become root after login: types sudo su - and answers sudo with the saved password', async () => {
+    const h = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'root-host', port: target.port, password: 'target-pass', becomeRoot: true });
+    const sender = makeSender();
+    const r = await ssh.openShell(win, store, sender, { hostId: h.id, cols: 80, rows: 24 });
+    assert(r.ok, r.message);
+    await until(() => (sender.out[r.id] || '').includes('target root shell'), 8000, `root shell (got ${JSON.stringify((sender.out[r.id] || '').slice(-200))})`);
+    assert(target.stats.sudoCommand === 'sudo su -', `command: ${target.stats.sudoCommand}`);
+    assert(!sender.out[r.id].includes('target-pass'), 'password visible in the terminal');
+    ssh.closeSession(r.id);
+  });
+  await test('become root: own command, sudo answered only once, a typed password works too', async () => {
+    const h = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'root-host-2', port: target.port, password: 'target-pass', becomeRoot: true, rootCommand: 'sudo -i' });
+    const before = target.stats.sudoAttempts || 0;
+    const sender = makeSender();
+    const r = await ssh.openShell(win, store, sender, { hostId: h.id, cols: 80, rows: 24 });
+    assert(r.ok, r.message);
+    await until(() => (sender.out[r.id] || '').includes('root shell'), 8000, 'root shell');
+    assert(target.stats.sudoCommand === 'sudo -i', `custom command: ${target.stats.sudoCommand}`);
+    assert(target.stats.sudoAttempts - before === 1, 'password answered more than once');
+    ssh.closeSession(r.id);
+    // No saved password: the one typed at login answers sudo.
+    const h3 = store.saveHost({ host: '127.0.0.1', username: 'tester', authType: 'password', name: 'root-host-3', port: target.port, becomeRoot: true });
+    const s3 = makeSender();
+    const r3 = await ssh.openShell(win, store, s3, { hostId: h3.id, cols: 80, rows: 24, secrets: { [h3.id]: { password: 'target-pass' } } });
+    assert(r3.ok, r3.message);
+    await until(() => (s3.out[r3.id] || '').includes('root shell'), 8000, 'typed password used for sudo');
+    ssh.closeSession(r3.id);
+  });
+  await test('host editor saves "become root"', async () => {
+    await js(`(() => {
+      openHostEditor(hosts.find(x => x.name === 'cmd-host'));
+      const f = document.querySelector('#host-form');
+      window.__disabledBefore = f.elements.rootCommand.disabled;
+      f.elements.becomeRoot.click();
+      f.elements.rootCommand.value = 'sudo su - postgres';
+      document.querySelector('#host-form [type=submit]').click();
+    })()`);
+    await until(() => js(`(() => { const h = hosts.find(x => x.name === 'cmd-host'); return h.becomeRoot && h.rootCommand === 'sudo su - postgres'; })()`), 5000, 'saved');
+    assert(await js('window.__disabledBefore') === true, 'command field should be disabled while unchecked');
+  });
+
   console.log('\nSplit terminals');
   const paneTexts = () => js(`termPanes(activeTab.layout).map(p => { const b = p.term.buffer.active; let t = ''; for (let i = 0; i < b.length; i++) t += b.getLine(i).translateToString(true) + '\\n'; return t; })`);
   await test('split right opens the same host again, side by side', async () => {

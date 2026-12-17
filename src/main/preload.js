@@ -14,6 +14,10 @@ contextBridge.exposeInMainWorld('api', {
     save: (h) => invoke('hosts:save', h),
     remove: (id) => invoke('hosts:delete', id),
   },
+  groups: {
+    list: () => invoke('groups:list'),
+    save: (group, data) => invoke('groups:save', group, data),
+  },
   store: {
     info: () => invoke('store:info'),
     reveal: () => invoke('store:reveal'),

@@ -222,7 +222,9 @@ function send(sender, channel, ...args) {
 
 async function openShell(win, store, sender, { hostId, cols, rows, secrets }) {
   let conn;
+  let host;
   try {
+    host = store.getHost(hostId);
     ({ conn } = await connectClient(win, store, hostId, { secrets }));
   } catch (e) {
     return toIpcError(e);
@@ -234,6 +236,7 @@ async function openShell(win, store, sender, { hostId, cols, rows, secrets }) {
       sessions.set(id, { type: 'shell', conn, stream, sender });
       stream.on('data', (d) => send(sender, 'ssh:data', id, d));
       stream.stderr.on('data', (d) => send(sender, 'ssh:data', id, d));
+      if (host.becomeRoot) becomeRoot(stream, host.rootCommand || 'sudo su -', host.authType === 'password' ? (secrets?.[hostId]?.password ?? store.unseal(host.password)) : '');
       const closed = (reason) => {
         if (!sessions.has(id)) return;
         sessions.delete(id);
@@ -246,6 +249,44 @@ async function openShell(win, store, sender, { hostId, cols, rows, secrets }) {
       resolve({ ok: true, id });
     });
   });
+}
+
+// "Become root after login": once the login output has settled (the prompt is there),
+// types the command. If sudo then asks for a password, answers it once with the login
+// password; a second prompt (wrong password) is left to the user.
+function becomeRoot(stream, command, password) {
+  let quiet = null;
+  let sent = false;
+  let answered = false;
+  let tail = '';
+  const giveUp = setTimeout(() => { sendCommand(); }, 4000);
+  function sendCommand() {
+    if (sent) return;
+    sent = true;
+    clearTimeout(giveUp);
+    clearTimeout(quiet);
+    tail = '';
+    stream.write(`${command}\r`);
+    setTimeout(() => stream.removeListener('data', onData), 15000);
+  }
+  function onData(d) {
+    if (!sent) {
+      clearTimeout(quiet);
+      quiet = setTimeout(sendCommand, 300);
+      return;
+    }
+    tail = (tail + d.toString('utf8')).slice(-200);
+    // "[sudo] password for user:" (also translated, e.g. "[sudo] wachtwoord voor user:")
+    if (/\[sudo\][^\n]*:\s*$/.test(tail)) {
+      tail = '';
+      if (!answered && password) {
+        answered = true;
+        stream.write(`${password}\r`);
+      } else stream.removeListener('data', onData);
+    }
+  }
+  stream.on('data', onData);
+  stream.on('close', () => { clearTimeout(giveUp); clearTimeout(quiet); });
 }
 
 // ---- local terminal -----------------------------------------------------------

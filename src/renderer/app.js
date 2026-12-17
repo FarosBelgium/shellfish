@@ -139,6 +139,7 @@ function alertError(title, err) {
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!$('#dialog-modal').classList.contains('hidden')) dialogResolve && dialogResolve(null);
+  else if (!$('#group-modal').classList.contains('hidden')) closeGroupEditor();
   else if (!$('#import-modal').classList.contains('hidden')) closeImport();
   else if (!$('#host-modal').classList.contains('hidden')) closeHostEditor();
 });
@@ -148,12 +149,14 @@ document.addEventListener('keydown', (e) => {
 // ===========================================================================
 
 let hosts = [];
+let groupSettings = {}; // group path -> { commands }
 
 async function loadHosts() {
   try {
-    hosts = await call(api.hosts.list());
+    [hosts, groupSettings] = await Promise.all([call(api.hosts.list()), call(api.groups.list())]);
   } catch (e) {
     hosts = [];
+    groupSettings = {};
     alertError('Could not read hosts.json', e);
   }
   renderHostList();
@@ -191,6 +194,18 @@ function saveCollapsed() {
 }
 
 const groupParts = (g) => (g || '').split('/').map((s) => s.trim()).filter(Boolean);
+
+// Saved commands of a host's group and its parent groups, innermost first: [{ path, commands }].
+function groupCommandSets(group) {
+  const parts = groupParts(group);
+  const out = [];
+  for (let i = parts.length; i > 0; i--) {
+    const path = parts.slice(0, i).join(' / ');
+    const commands = groupSettings[path]?.commands;
+    if (commands?.length) out.push({ path, commands });
+  }
+  return out;
+}
 
 // Builds { name, path, groups: Map, hosts: [] } from the hosts' group paths.
 function buildGroupTree(list) {
@@ -264,6 +279,15 @@ function renderGroupNode(node, depth, searching, out) {
     el('span', { class: 'group-icon', text: open ? '📂' : '📁' }),
     el('span', { class: 'group-name', text: g.name }),
     el('span', { class: 'group-count', text: String(countHosts(g)) }),
+    (() => {
+      const n = groupSettings[g.path]?.commands?.length || 0;
+      return el('button', {
+        class: `group-cmds${n ? ' has' : ''}`,
+        title: `Saved commands for ${g.path}${n ? ` (${n})` : ''}: shown in the terminal of every host in this group`,
+        text: n ? `>_ ${n}` : '>_',
+        onclick: (e) => { e.stopPropagation(); openGroupEditor(g.path); },
+      });
+    })(),
     el('button', {
       class: 'group-add', title: `New host in ${g.path}`, text: '+',
       onclick: (e) => { e.stopPropagation(); openHostEditor(null, { group: g.path }); },
@@ -514,7 +538,11 @@ function openHostEditor(h, { duplicate = false, group = '' } = {}) {
   f.privateKeyPath.value = h?.privateKeyPath || '';
   f.notes.value = h?.notes || '';
   f.legacyAlgorithms.checked = !!h?.legacyAlgorithms;
+  f.becomeRoot.checked = !!h?.becomeRoot;
+  f.rootCommand.value = h?.rootCommand || '';
+  f.rootCommand.disabled = !f.becomeRoot.checked;
   $('#cmd-list').replaceChildren(...(h?.commands || []).map((c) => commandRow(c)));
+  renderInheritedCommands();
   const auth = h?.authType || 'password';
   form.querySelector(`input[name=authType][value=${auth}]`).checked = true;
   setAuthPane(auth);
@@ -539,8 +567,43 @@ function openHostEditor(h, { duplicate = false, group = '' } = {}) {
 
 // ---- saved commands (editor) ----
 
+// Drag to reorder the items (matching selector) of a container. Items only trade
+// places with items of the same data-scope. onDrop(item) runs after a drag.
+function sortable(container, selector, { axis = 'y', onDrop = null } = {}) {
+  let dragged = null;
+  container.addEventListener('dragstart', (e) => {
+    const item = e.target.closest?.(selector);
+    if (!item || !container.contains(item)) return;
+    dragged = item;
+    item.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('application/x-shellfish-sort', '');
+    if (e.target !== item) e.dataTransfer.setDragImage(item, 12, 12); // dragged by its handle
+    e.stopPropagation();
+  });
+  container.addEventListener('dragover', (e) => {
+    if (!dragged) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const over = e.target.closest?.(selector);
+    if (!over || over === dragged || over.dataset.scope !== dragged.dataset.scope) return;
+    const r = over.getBoundingClientRect();
+    const after = axis === 'x' ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2;
+    over.parentNode.insertBefore(dragged, after ? over.nextSibling : over);
+  });
+  container.addEventListener('drop', (e) => { if (dragged) e.preventDefault(); });
+  container.addEventListener('dragend', () => {
+    if (!dragged) return;
+    const item = dragged;
+    dragged = null;
+    item.classList.remove('dragging');
+    onDrop?.(item);
+  });
+}
+
 function commandRow(c = { name: '', command: '', run: false }) {
   const row = el('div', { class: 'cmd-row' },
+    el('span', { class: 'drag-handle', draggable: 'true', title: 'Drag to reorder', text: '⠿' }),
     el('input', { class: 'cmd-name', placeholder: 'Name, e.g. Disk usage', value: c.name, maxlength: '60', spellcheck: 'false' }),
     el('textarea', { class: 'cmd-text', rows: String(Math.min(4, Math.max(1, c.command.split('\n').length))), placeholder: 'Command, e.g. df -h', spellcheck: 'false' }),
     el('label', { class: 'cmd-run', title: 'Press Enter after pasting, so the command runs immediately' },
@@ -551,19 +614,72 @@ function commandRow(c = { name: '', command: '', run: false }) {
   return row;
 }
 
-function readCommandRows() {
-  return [...document.querySelectorAll('#cmd-list .cmd-row')].map((row) => ({
+function readCommandRows(list = $('#cmd-list')) {
+  return [...list.querySelectorAll('.cmd-row')].map((row) => ({
     name: row.querySelector('.cmd-name').value,
     command: row.querySelector('.cmd-text').value,
     run: row.querySelector('.cmd-run-box').checked,
   })).filter((c) => c.command.trim());
 }
 
-$('#btn-add-cmd').addEventListener('click', () => {
-  const row = commandRow();
-  $('#cmd-list').append(row);
-  row.querySelector('.cmd-name').focus();
+for (const [btn, list] of [['#btn-add-cmd', '#cmd-list'], ['#btn-add-group-cmd', '#group-cmd-list']]) {
+  $(btn).addEventListener('click', () => {
+    const row = commandRow();
+    $(list).append(row);
+    row.querySelector('.cmd-name').focus();
+  });
+  sortable($(list), '.cmd-row');
+}
+
+// In the host editor: which group commands this host also gets.
+function renderInheritedCommands() {
+  const sets = groupCommandSets(form.elements.group.value);
+  $('#cmd-inherited').replaceChildren(...sets.flatMap((s, i) => [
+    i ? ' · ' : 'Also shown: ',
+    `${s.commands.length} command${s.commands.length === 1 ? '' : 's'} from group ${s.path} `,
+    el('button', { type: 'button', class: 'link-btn', text: '(edit)', onclick: () => openGroupEditor(s.path) }),
+  ]));
+}
+form.elements.group.addEventListener('input', renderInheritedCommands);
+form.elements.becomeRoot.addEventListener('change', (e) => {
+  form.elements.rootCommand.disabled = !e.target.checked;
+  if (e.target.checked) form.elements.rootCommand.focus();
 });
+
+// ---- group editor: saved commands shared by all hosts in a group ----
+
+const groupForm = $('#group-form');
+
+function openGroupEditor(path) {
+  const inGroup = hosts.filter((h) => { const g = groupParts(h.group).join(' / '); return g === path || g.startsWith(`${path} / `); });
+  const hasSub = inGroup.some((h) => groupParts(h.group).join(' / ') !== path);
+  groupForm.dataset.group = path;
+  $('#group-form-title').textContent = `Commands for group ${path}`;
+  $('#group-form-info').textContent = `Shown in the terminal of every host in this group${hasSub ? ' and its subgroups' : ''} (${inGroup.length} host${inGroup.length === 1 ? '' : 's'}), after the host's own commands.`;
+  $('#group-form-error').textContent = '';
+  $('#group-cmd-list').replaceChildren(...(groupSettings[path]?.commands || []).map((c) => commandRow(c)));
+  $('#group-modal').classList.remove('hidden');
+  if (!$('#group-cmd-list').children.length) $('#btn-add-group-cmd').click();
+}
+
+function closeGroupEditor() {
+  $('#group-modal').classList.add('hidden');
+  $('#group-cmd-list').replaceChildren();
+}
+
+groupForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await call(api.groups.save(groupForm.dataset.group, { commands: readCommandRows($('#group-cmd-list')) }));
+    closeGroupEditor();
+    await loadHosts();
+    if (!$('#host-modal').classList.contains('hidden')) renderInheritedCommands();
+  } catch (err) {
+    $('#group-form-error').textContent = err.message;
+  }
+});
+groupForm.querySelector('[data-close]').addEventListener('click', closeGroupEditor);
+$('#group-modal').addEventListener('mousedown', (e) => { if (e.target.id === 'group-modal') closeGroupEditor(); });
 
 function closeHostEditor() {
   $('#host-modal').classList.add('hidden');
@@ -609,6 +725,8 @@ form.addEventListener('submit', async (e) => {
     color: f.color.value,
     jumpHostId: f.jumpHostId.value,
     legacyAlgorithms: f.legacyAlgorithms.checked,
+    becomeRoot: f.becomeRoot.checked,
+    rootCommand: f.rootCommand.value,
     copySecretsFrom: duplicateFrom || undefined,
     password: f.password.value || null,
     passphrase: f.passphrase.value || null,
@@ -1228,24 +1346,52 @@ function createTerminalPane(host) {
     term.focus();
   }
 
+  // The host's own commands, then those of its group(s). Each set: { scope, path?, commands }.
+  const commandSets = () => {
+    const h = currentHost();
+    return [{ scope: 'host', commands: h.commands || [] }, ...groupCommandSets(h.group).map((g) => ({ scope: `group:${g.path}`, ...g }))];
+  };
+
   function renderCommandBar() {
     if (!cmdBar) return;
-    const h = currentHost();
-    const cmds = h.commands || [];
-    cmdBar.replaceChildren(
-      ...cmds.map((c) => el('button', {
-        class: `cmd-chip${c.run ? ' run' : ''}`,
-        title: `${c.command}\n\n${c.run ? 'Click to paste and run' : 'Click to paste (then press Enter to run)'} · right-click to edit`,
+    const sets = commandSets();
+    const chips = [];
+    for (const set of sets) {
+      if (chips.length && set.commands.length) chips.push(el('span', { class: 'cmd-sep' }));
+      set.commands.forEach((c, i) => chips.push(el('button', {
+        class: `cmd-chip${c.run ? ' run' : ''}${set.path ? ' group' : ''}`,
+        draggable: 'true',
+        dataset: { scope: set.scope, index: String(i) },
+        title: `${set.path ? `From group ${set.path}\n\n` : ''}${c.command}\n\n${c.run ? 'Click to paste and run' : 'Click to paste (then press Enter to run)'} · drag to reorder · right-click to edit`,
         onclick: () => pasteCommand(c),
-        oncontextmenu: (e) => { e.preventDefault(); openHostEditor(currentHost()); },
-      }, c.run ? el('span', { class: 'cmd-run-icon', text: '▶' }) : null, c.name)),
+        oncontextmenu: (e) => { e.preventDefault(); if (set.path) openGroupEditor(set.path); else openHostEditor(currentHost()); },
+      }, c.run ? el('span', { class: 'cmd-run-icon', text: '▶' }) : null, c.name)));
+    }
+    cmdBar.replaceChildren(...chips,
       el('button', {
         class: 'cmd-chip add',
         title: 'Save a command for this host (uses the selected terminal text)',
-        text: cmds.length ? '+' : '+ Save a command',
+        text: sets.some((s) => s.commands.length) ? '+' : '+ Save a command',
         onclick: saveCommandFromTerminal,
       }));
   }
+
+  // A chip dragged to another place: save the new order of its host or group.
+  async function saveChipOrder(chip) {
+    const scope = chip.dataset.scope;
+    const set = commandSets().find((s) => s.scope === scope);
+    const order = [...cmdBar.querySelectorAll('.cmd-chip[data-scope]')].filter((c) => c.dataset.scope === scope).map((c) => Number(c.dataset.index));
+    if (!set || order.every((n, i) => n === i)) return;
+    const commands = order.map((i) => set.commands[i]).filter(Boolean);
+    try {
+      if (set.path) await call(api.groups.save(set.path, { commands }));
+      else await call(api.hosts.save({ ...currentHost(), commands, password: null, passphrase: null }));
+    } catch (e) {
+      alertError('Could not save the order', e);
+    }
+    await loadHosts(); // re-renders every command bar
+  }
+  if (cmdBar) sortable(cmdBar, '.cmd-chip[data-scope]', { axis: 'x', onDrop: saveChipOrder });
   pane.refreshCommands = renderCommandBar;
   renderCommandBar();
   term.onResize(({ cols, rows }) => { if (sessionId) api.ssh.resize(sessionId, cols, rows); });

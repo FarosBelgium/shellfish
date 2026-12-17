@@ -1,7 +1,7 @@
 // Local, file-based storage for saved hosts and trusted host keys.
 //
 // Everything lives in a single data directory (default: ./data next to the app):
-//   hosts.json        saved connections (human-readable JSON)
+//   hosts.json        saved connections and per-group settings (human-readable JSON)
 //   known_hosts.json  host key fingerprints you have trusted (TOFU)
 //
 // Secrets (passwords and key passphrases) are encrypted with the operating
@@ -149,6 +149,9 @@ class Store {
       passphrase: existing?.passphrase || source?.passphrase || '',
       notes: str(input.notes),
       commands: cleanCommands(input.commands),
+      // Run e.g. "sudo su -" right after login; the saved password answers sudo's prompt.
+      becomeRoot: !!input.becomeRoot,
+      rootCommand: str(input.rootCommand).replace(/[\r\n]+/g, ' ').slice(0, 200),
     };
 
     if (!host.host) throw new Error('Host / IP address is required');
@@ -179,6 +182,27 @@ class Store {
     else doc.hosts.push(host);
     this._write(this.hostsFile, doc);
     return publicHost(host);
+  }
+
+  // ---- groups -----------------------------------------------------------
+
+  // Settings per group path ("Klant A / Prod"): { commands } shared by its hosts and subgroups.
+  listGroups() {
+    const doc = this._readHostsDoc();
+    return doc.groups && typeof doc.groups === 'object' ? doc.groups : {};
+  }
+
+  saveGroup(group, input) {
+    const key = groupPath(group);
+    if (!key) throw new Error('Group name is required');
+    const doc = this._readHostsDoc();
+    const groups = doc.groups && typeof doc.groups === 'object' ? doc.groups : {};
+    const commands = cleanCommands(input && input.commands);
+    if (commands.length) groups[key] = { ...groups[key], commands };
+    else delete groups[key];
+    doc.groups = groups;
+    this._write(this.hostsFile, doc);
+    return groups;
   }
 
   deleteHost(id) {

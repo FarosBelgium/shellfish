@@ -78,6 +78,8 @@ function registerIpc() {
   handle('hosts:list', () => store.listHosts());
   handle('hosts:save', (_e, host) => store.saveHost(host));
   handle('hosts:delete', (_e, id) => store.deleteHost(id));
+  handle('groups:list', () => store.listGroups());
+  handle('groups:save', (_e, group, data) => store.saveGroup(group, data));
   handle('store:info', () => ({ dir: store.dir, file: store.hostsFile, encrypted: store.canEncrypt() }));
   handle('store:reveal', () => shell.showItemInFolder(store.hostsFile));
   handle('import:open', async (_e, { sshConfig, putty } = {}) => {

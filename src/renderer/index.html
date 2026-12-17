@@ -108,17 +108,45 @@
         <span>Allow older algorithms <span class="muted">(only for old servers that refuse to connect otherwise)</span></span>
       </label>
 
+      <div class="root-field">
+        <label class="check-row" title="Right after login Shellfish types this command, e.g. sudo su - to become root. If sudo asks for a password, the saved login password is filled in once. SFTP is not affected.">
+          <input type="checkbox" name="becomeRoot">
+          <span>Become root after login <span class="muted">(the saved password answers sudo's question)</span></span>
+        </label>
+        <input name="rootCommand" placeholder="sudo su -" spellcheck="false">
+      </div>
+
       <label>Notes<textarea name="notes" rows="2" spellcheck="false"></textarea></label>
 
       <div class="cmd-field">
-        <span class="field-label">Saved commands <span class="muted">(click one in the terminal to paste it)</span></span>
-        <div id="cmd-list"></div>
+        <span class="field-label">Saved commands <span class="muted">(click one in the terminal to paste it; drag ⠿ to reorder)</span></span>
+        <div id="cmd-list" class="cmd-list"></div>
         <button type="button" class="btn small" id="btn-add-cmd">+ Add command</button>
+        <p id="cmd-inherited" class="muted small"></p>
       </div>
       <p id="host-form-error" class="error"></p>
       <div class="modal-actions">
         <button type="button" class="btn danger" id="btn-delete-host">Delete</button>
         <button type="button" class="btn" id="btn-duplicate-host" title="Save a copy of this host that you can adjust">Duplicate</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-close>Cancel</button>
+        <button type="submit" class="btn primary">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Saved commands of a group -->
+  <div id="group-modal" class="modal hidden">
+    <form id="group-form" class="modal-card" autocomplete="off">
+      <h2 id="group-form-title"></h2>
+      <p id="group-form-info" class="muted"></p>
+      <div class="cmd-field">
+        <span class="field-label">Saved commands <span class="muted">(drag ⠿ to reorder)</span></span>
+        <div id="group-cmd-list" class="cmd-list"></div>
+        <button type="button" class="btn small" id="btn-add-group-cmd">+ Add command</button>
+      </div>
+      <p id="group-form-error" class="error"></p>
+      <div class="modal-actions">
         <span class="spacer"></span>
         <button type="button" class="btn" data-close>Cancel</button>
         <button type="submit" class="btn primary">Save</button>

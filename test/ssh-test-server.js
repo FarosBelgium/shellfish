@@ -68,18 +68,28 @@ function startServer({ name, username = 'tester', password, publicKey, allowForw
         session.on('window-change', (accept) => accept && accept());
         session.on('shell', (accept) => {
           // A fake shell: greets with the server name and echoes each line back.
+          // "sudo ..." asks for the login password (not echoed) and then shows a root prompt.
           const stream = accept();
           stream.write(`Welcome to ${name}\r\n$ `);
           let line = '';
+          let sudo = false;
           stream.on('data', (d) => {
             for (const ch of d.toString()) {
               if (ch === '\r' || ch === '\n') {
                 if (line === 'exit') { stream.exit(0); stream.end(); return; }
-                stream.write(`\r\n${name} says: ${line}\r\n$ `);
+                if (sudo) {
+                  sudo = line !== password;
+                  stats.sudoAttempts = (stats.sudoAttempts || 0) + 1;
+                  stream.write(sudo ? '\r\nSorry, try again.\r\n[sudo] password for tester: ' : `\r\n${name} root shell\r\n# `);
+                } else if (line.startsWith('sudo ')) {
+                  sudo = true;
+                  stats.sudoCommand = line;
+                  stream.write('\r\n[sudo] password for tester: ');
+                } else stream.write(`\r\n${name} says: ${line}\r\n$ `);
                 line = '';
               } else {
                 line += ch;
-                stream.write(ch);
+                if (!sudo) stream.write(ch);
               }
             }
           });
